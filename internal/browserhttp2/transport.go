@@ -288,11 +288,12 @@ type clientStream struct {
 	ctx       context.Context
 	reqCancel <-chan struct{}
 
-	trace         *httptrace.ClientTrace // or nil
-	ID            uint32
-	bufPipe       pipe // buffered pipe with the flow-controlled response payload
-	requestedGzip bool
-	isHead        bool
+	trace            *httptrace.ClientTrace // or nil
+	ID               uint32
+	bufPipe          pipe // buffered pipe with the flow-controlled response payload
+	requestedGzip    bool
+	isHead           bool
+	streamingConnect bool
 
 	abortOnce sync.Once
 	abort     chan struct{} // closed to signal stream should end immediately
@@ -606,6 +607,10 @@ func (cc *ClientConn) setGoAway(f *GoAwayFrame) {
 			// The server's GOAWAY indicates that it received this stream.
 			// It will either finish processing it, or close the connection
 			// without doing so. Either way, leave the stream alone for now.
+			continue
+		}
+		if cs.streamingConnect && !cs.firstByte && cc.goAway.ErrCode == ErrCodeNo {
+			cs.abortStreamLocked(ErrUnprocessedConnect)
 			continue
 		}
 		if streamID == 1 && cc.goAway.ErrCode != ErrCodeNo {
@@ -991,6 +996,7 @@ func (cc *ClientConn) internalRoundTrip(req *http.Request, streamf func(*clientS
 		//lint:ignore SA1019 Retain the pinned upstream compatibility path; see UPSTREAM.md.
 		reqCancel:            req.Cancel,
 		isHead:               req.Method == "HEAD",
+		streamingConnect:     req.Method == http.MethodConnect && req.Body != nil && req.Body != http.NoBody && req.GetBody == nil,
 		reqBody:              req.Body,
 		reqBodyContentLength: actualContentLength(req),
 		trace:                httptrace.ContextClientTrace(ctx),

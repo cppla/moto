@@ -284,7 +284,7 @@ func TestHTTP2ConnectStatusFailuresAreNotSharedSetupFailures(t *testing.T) {
 		if !errors.As(err, &status) || status.statusCode != http.StatusProxyAuthRequired {
 			t.Fatalf("CONNECT error = %v, want HTTP 407", err)
 		}
-		if group, grouped := connectProxyExclusiveSetupFailureGroup(err); grouped || group != nil {
+		if h2, h3 := connectProxySetupFailureGroups(err); h2 != nil || h3 != nil {
 			t.Fatal("a stream-level HTTP response was grouped as a physical setup failure")
 		}
 		snapshot := runtime.routes.snapshot(rule, target.Address, time.Now())
@@ -302,17 +302,19 @@ func TestConnectProxySharedSetupCompositePreservesIndependentFailures(t *testing
 	h2 := &http2SetupError{cause: io.ErrUnexpectedEOF, group: group}
 	h3 := &http3SetupError{cause: context.DeadlineExceeded, group: newRouteFailureGroup()}
 	for _, test := range []struct {
-		name string
-		err  error
-		want *routeFailureGroup
+		name    string
+		err     error
+		want    *routeFailureGroup
+		partner *routeFailureGroup
 	}{
+		{name: "missing_h3_failure", err: (*http3SetupError)(nil)},
 		{name: "plain_h2", err: h2, want: group},
 		{name: "wrapped_h2", err: fmt.Errorf("CONNECT: %w", h2), want: group},
 		{name: "same_physical_failure", err: errors.Join(h2, h2), want: group},
 		{name: "unavailable_then_h2", err: errors.Join(errConnectProxyProtocolUnavailable, h2), want: group},
 		{name: "cooldown_then_h2", err: errors.Join(errConnectProxyProtocolCoolingDown, h2), want: group},
 		{name: "independent_h2", err: errors.Join(h2, &http2SetupError{cause: io.EOF, group: newRouteFailureGroup()})},
-		{name: "independent_h3", err: errors.Join(h3, h2)},
+		{name: "h3_then_h2", err: errors.Join(h3, h2), want: group, partner: h3.group},
 		{name: "independent_transport", err: errors.Join(h2, io.EOF)},
 		{name: "independent_stream", err: errors.Join(h2, errors.New("HTTP/2 CONNECT stream reset"))},
 		{name: "independent_auth", err: errors.Join(h2, &connectProxyStatusError{protocol: config.ConnectProxyH2, statusCode: http.StatusProxyAuthRequired})},
@@ -323,12 +325,9 @@ func TestConnectProxySharedSetupCompositePreservesIndependentFailures(t *testing
 				if wrapped {
 					err = fmt.Errorf("target attempt: %w", err)
 				}
-				got, grouped := connectProxyExclusiveSetupFailureGroup(err)
-				if got != test.want || grouped != (test.want != nil) {
-					t.Fatalf("failure group = %p/%v, want %p", got, grouped, test.want)
-				}
-				if got := routeObservationFailureGroup(connectProxyRouteObservationError(err)); got != test.want {
-					t.Fatalf("route observation group = %p, want %p", got, test.want)
+				h2, h3 := connectProxySetupFailureGroups(err)
+				if h2 != test.want || h3 != test.partner {
+					t.Fatalf("failure groups = (%p, %p), want (%p, %p)", h2, h3, test.want, test.partner)
 				}
 			})
 		}
@@ -338,5 +337,53 @@ func TestConnectProxySharedSetupCompositePreservesIndependentFailures(t *testing
 		if !errors.Is(connectProxyRouteObservationError(err), errRouteReachable) {
 			t.Fatalf("final HTTP %d no longer proves route reachability", status)
 		}
+	}
+}
+
+func TestConnectProxyRouteFailureDeduplicatesOnlyAnExactSetupPair(t *testing.T) {
+	h2 := &http2SetupError{cause: io.EOF, group: newRouteFailureGroup()}
+	h3 := &http3SetupError{cause: io.EOF, group: newRouteFailureGroup()}
+	pair := errors.Join(h2, h3)
+	for _, test := range []struct {
+		name          string
+		second, third error
+	}{
+		{
+			name:   "partially_shared_pairs",
+			second: errors.Join(h2, &http3SetupError{cause: io.EOF, group: newRouteFailureGroup()}),
+			third:  errors.Join(&http2SetupError{cause: io.EOF, group: newRouteFailureGroup()}, h3),
+		},
+		{name: "single_protocol_observations", second: h2, third: h3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			registry := newRouteHealthRegistry()
+			rule := &config.Rule{Name: "setup-pair", Mode: config.ModeBoost}
+			address := "proxy.example:443"
+			now := time.Now()
+			for _, step := range []struct {
+				err      error
+				failures int
+			}{
+				{pair, 1},
+				{fmt.Errorf("reversed: %w", errors.Join(h3, h2)), 1},
+				{test.second, 2},
+				{pair, 2},
+				{test.third, 3},
+			} {
+				attempt, err := registry.begin(rule, address, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				observed := connectProxyRouteObservationError(step.err)
+				if !errors.Is(observed, io.EOF) {
+					t.Fatal("observation lost the original error")
+				}
+				routeObserve(attempt, time.Millisecond, observed, now)
+				state := registry.snapshot(rule, address, now)
+				if state.ConsecutiveFailures != step.failures || state.CircuitOpen != (step.failures == routeFailureThreshold) {
+					t.Fatalf("observed %v: failures=%d open=%t, want %d failures", step.err, state.ConsecutiveFailures, state.CircuitOpen, step.failures)
+				}
+			}
+		})
 	}
 }

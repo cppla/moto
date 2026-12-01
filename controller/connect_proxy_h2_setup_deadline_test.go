@@ -139,8 +139,8 @@ func TestHTTP2SharedSetupWaiterDeadlineCountsOncePerRoute(t *testing.T) {
 						t.Fatalf("waiter %d error = %v, want %v", index, err, cause)
 					}
 					if !test.canceled {
-						group, grouped := connectProxyExclusiveSetupFailureGroup(err)
-						if !grouped || group == nil {
+						group, h3 := connectProxySetupFailureGroups(err)
+						if h3 != nil || group == nil {
 							t.Errorf("waiter %d lost its shared physical setup identity: %v", index, err)
 						} else if shared != nil && shared != group {
 							t.Errorf("waiter %d group = %p, want the same physical group %p", index, group, shared)
@@ -221,9 +221,9 @@ func TestHTTP2IndependentPhysicalSetupDeadlinesTripCircuit(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("physical setup %d error = %v, want deadline exceeded", index, err)
 		}
-		group, grouped := connectProxyExclusiveSetupFailureGroup(err)
-		if !grouped || group == nil || group == previous {
-			t.Errorf("physical setup %d group = %p/%t, previous = %p; want a distinct group", index, group, grouped, previous)
+		group, h3 := connectProxySetupFailureGroups(err)
+		if h3 != nil || group == nil || group == previous {
+			t.Errorf("physical setup %d group = %p/%p, previous = %p; want a distinct group", index, group, h3, previous)
 		}
 		previous = group
 		// Wait for deletion of this physical call before starting a new one.
@@ -278,9 +278,9 @@ func TestHTTP2SharedSetupCommonDeadlineRetainsPhysicalIdentity(t *testing.T) {
 	for index := 0; index < waiterCount; index++ {
 		select {
 		case err := <-results:
-			group, grouped := connectProxyExclusiveSetupFailureGroup(err)
-			if !errors.Is(err, context.DeadlineExceeded) || !grouped || group == nil {
-				t.Fatalf("common deadline waiter %d = %v, group=%p/%t", index, err, group, grouped)
+			group, h3 := connectProxySetupFailureGroups(err)
+			if !errors.Is(err, context.DeadlineExceeded) || h3 != nil || group == nil {
+				t.Fatalf("common deadline waiter %d = %v, group=%p/%p", index, err, group, h3)
 			}
 			if shared != nil && group != shared {
 				t.Fatalf("one physical setup produced distinct groups %p and %p", shared, group)
@@ -342,9 +342,9 @@ func TestHTTP2SharedSetupCanceledRetryRetainsDeadlineIdentity(t *testing.T) {
 	// may actually have expired; do not lose its last shared physical attempt
 	// between deciding to retry and checking the now-canceled stream context.
 	err := http2SetupCallerError(secondWaiter, nil, context.DeadlineExceeded)
-	group, grouped := connectProxyExclusiveSetupFailureGroup(err)
-	if !errors.Is(err, context.DeadlineExceeded) || !grouped || group != call.group {
-		t.Fatalf("canceled shared retry lost deadline identity: %v, group=%p/%t, want %p", err, group, grouped, call.group)
+	group, h3 := connectProxySetupFailureGroups(err)
+	if !errors.Is(err, context.DeadlineExceeded) || h3 != nil || group != call.group {
+		t.Fatalf("canceled shared retry lost deadline identity: %v, group=%p/%p, want %p", err, group, h3, call.group)
 	}
 }
 
@@ -377,9 +377,9 @@ func TestHTTP2SetupCallerErrorPreservesOnlyPhysicalFailures(t *testing.T) {
 			waiter := &http2SetupWaiter{}
 			waiter.waitingOn(test.call)
 			err := http2SetupCallerError(waiter, test.previous, test.caller)
-			group, grouped := connectProxyExclusiveSetupFailureGroup(err)
-			if !errors.Is(err, test.caller) || group != test.want || grouped != (test.want != nil) {
-				t.Fatalf("caller error = %v, group=%p/%t; want cause=%v group=%p", err, group, grouped, test.caller, test.want)
+			group, h3 := connectProxySetupFailureGroups(err)
+			if !errors.Is(err, test.caller) || group != test.want || h3 != nil {
+				t.Fatalf("caller error = %v, group=%p/%p; want cause=%v group=%p", err, group, h3, test.caller, test.want)
 			}
 		})
 	}
@@ -449,7 +449,7 @@ func TestHTTP2ConnectResponseDeadlinesRemainIndependentFailures(t *testing.T) {
 					if !errors.Is(err, context.DeadlineExceeded) {
 						t.Fatalf("CONNECT response %d error = %v, want deadline exceeded", index, err)
 					}
-					if group, grouped := connectProxyExclusiveSetupFailureGroup(err); grouped || group != nil {
+					if group, h3 := connectProxySetupFailureGroups(err); h3 != nil || group != nil {
 						t.Fatalf("independent CONNECT response deadline was merged into setup group %p", group)
 					}
 				case <-time.After(3 * time.Second):
@@ -537,7 +537,7 @@ func TestHTTP2ConnectResponseDeadlineDoesNotJoinAnotherPhysicalSetup(t *testing.
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("first CONNECT error = %v, want deadline exceeded", err)
 		}
-		if group, grouped := connectProxyExclusiveSetupFailureGroup(err); grouped || group != nil {
+		if group, h3 := connectProxySetupFailureGroups(err); h3 != nil || group != nil {
 			t.Fatalf("stream response timeout incorrectly inherited the unrelated in-flight setup group %p", group)
 		}
 	case <-time.After(3 * time.Second):

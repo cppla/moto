@@ -1142,55 +1142,58 @@ func connectProxyRouteObservationError(err error) error {
 	if connectProxyErrorIsRouteNeutral(err) {
 		return errRouteReachable
 	}
-	if group, ok := connectProxyExclusiveSetupFailureGroup(err); ok {
-		return &routeFailureObservation{cause: err, group: group}
+	h2, h3 := connectProxySetupFailureGroups(err)
+	if h2 != nil {
+		return &routeFailureObservation{cause: err, group: h2, partner: h3}
+	}
+	if h3 != nil {
+		return &routeFailureObservation{cause: err, group: h3}
 	}
 	return err
 }
 
-// connectProxyExclusiveSetupFailureGroup returns a shared physical H2/H3 setup
-// group only when every non-neutral failure in the composite came from that
-// same group. A later independent transport/auth/CONNECT failure must remain a
-// full route failure and must never be hidden behind setup de-duplication.
-func connectProxyExclusiveSetupFailureGroup(err error) (*routeFailureGroup, bool) {
+// Return at most one physical setup identity per protocol. Any independent
+// CONNECT failure, or two distinct setups of the same protocol, makes the
+// result ineligible for deduplication.
+func connectProxySetupFailureGroups(err error) (h2, h3 *routeFailureGroup) {
 	if err == nil || connectProxyErrorIsRouteNeutral(err) {
-		return nil, false
+		return nil, nil
 	}
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		var selected *routeFailureGroup
-		found := false
-		for _, child := range joined.Unwrap() {
+	switch e := err.(type) {
+	case *http2SetupError:
+		if e != nil {
+			h2 = e.group
+		}
+	case *http3SetupError:
+		if e != nil {
+			h3 = e.group
+		}
+	case interface{ Unwrap() []error }:
+		for _, child := range e.Unwrap() {
 			if child == nil || connectProxyErrorIsRouteNeutral(child) {
 				continue
 			}
-			group, grouped := connectProxyExclusiveSetupFailureGroup(child)
-			if !grouped || group == nil {
-				return nil, false
+			childH2, childH3 := connectProxySetupFailureGroups(child)
+			if childH2 == nil && childH3 == nil {
+				return nil, nil
 			}
-			if selected != nil && selected != group {
-				return nil, false
+			if childH2 != nil {
+				if h2 != nil && h2 != childH2 {
+					return nil, nil
+				}
+				h2 = childH2
 			}
-			selected = group
-			found = true
+			if childH3 != nil {
+				if h3 != nil && h3 != childH3 {
+					return nil, nil
+				}
+				h3 = childH3
+			}
 		}
-		return selected, found
+	default:
+		return connectProxySetupFailureGroups(errors.Unwrap(err))
 	}
-	switch setupErr := err.(type) {
-	case *http2SetupError:
-		if setupErr != nil && setupErr.group != nil {
-			return setupErr.group, true
-		}
-	case *http3SetupError:
-		if setupErr != nil && setupErr.group != nil {
-			return setupErr.group, true
-		}
-	}
-	// Inspect wrappers one level at a time. errors.As would find a setup error
-	// inside a wrapped Join without checking its independent sibling failures.
-	if wrapped := errors.Unwrap(err); wrapped != nil {
-		return connectProxyExclusiveSetupFailureGroup(wrapped)
-	}
-	return nil, false
+	return h2, h3
 }
 
 func (runtime *routingRuntime) dialRouteTarget(ctx context.Context, rule *config.Rule, address string) (net.Conn, error) {

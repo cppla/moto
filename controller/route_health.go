@@ -81,6 +81,7 @@ type routeHealthKey struct {
 type routeFailureClaimKey struct {
 	registry *routeHealthRegistry
 	route    routeHealthKey
+	partner  *routeFailureGroup // Mixed observations claim the exact pair on the H2 group.
 }
 
 // routeFailureGroup represents one physical setup failure shared by multiple
@@ -93,19 +94,20 @@ type routeFailureGroup struct {
 }
 
 type routeFailureObservation struct {
-	cause error
-	group *routeFailureGroup
+	cause   error
+	group   *routeFailureGroup
+	partner *routeFailureGroup
 }
 
 func newRouteFailureGroup() *routeFailureGroup {
 	return &routeFailureGroup{claimed: make(map[routeFailureClaimKey]struct{})}
 }
 
-func (group *routeFailureGroup) claim(registry *routeHealthRegistry, route routeHealthKey) bool {
+func (group *routeFailureGroup) claim(registry *routeHealthRegistry, route routeHealthKey, partner *routeFailureGroup) bool {
 	if group == nil || registry == nil {
 		return true
 	}
-	key := routeFailureClaimKey{registry: registry, route: route}
+	key := routeFailureClaimKey{registry: registry, route: route, partner: partner}
 	group.mu.Lock()
 	defer group.mu.Unlock()
 	if _, exists := group.claimed[key]; exists {
@@ -127,14 +129,6 @@ func (observation *routeFailureObservation) Unwrap() error {
 		return nil
 	}
 	return observation.cause
-}
-
-func routeObservationFailureGroup(err error) *routeFailureGroup {
-	var observation *routeFailureObservation
-	if errors.As(err, &observation) && observation != nil {
-		return observation.group
-	}
-	return nil
 }
 
 type routeAttempt struct {
@@ -522,7 +516,7 @@ func routeObserve(attempt routeAttempt, latency time.Duration, err error, now ti
 		// transition an open circuit.
 		return
 	}
-	if group := routeObservationFailureGroup(err); group != nil && !group.claim(registry, attempt.key) {
+	if failure, _ := errors.AsType[*routeFailureObservation](err); failure != nil && !failure.group.claim(registry, attempt.key, failure.partner) {
 		// A duplicate result from the same physical setup is neutral. If this
 		// logical attempt happened to own half-open probing, release ownership so
 		// a genuinely new physical setup can probe immediately.

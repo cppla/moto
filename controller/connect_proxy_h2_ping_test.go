@@ -105,12 +105,15 @@ func TestHTTP2ConnectPingTimeoutClosesSharedConnectionAndReconnects(t *testing.T
 	}
 }
 
-// A frame-level TLS peer lets the test selectively withhold PING ACKs while
-// retaining real certificate verification, uTLS, pooling, and CONNECT streams.
+type http2TestConnectHandler func(uint64, *xhttp2.MetaHeadersFrame, *xhttp2.Framer) (handled bool, err error)
+
+// A frame-level TLS peer retains real certificate verification, pooling, and
+// CONNECT streams while allowing tests to control individual protocol frames.
 type http2PingTestProxy struct {
-	listener net.Listener
-	roots    *x509.CertPool
-	ackDelay time.Duration
+	listener  net.Listener
+	roots     *x509.CertPool
+	ackDelay  time.Duration
+	onConnect http2TestConnectHandler
 
 	accepted           atomic.Uint64
 	dropFirstPingACK   atomic.Bool
@@ -127,6 +130,11 @@ type http2PingTestProxy struct {
 
 func newHTTP2PingTestProxy(t *testing.T, ackDelay time.Duration) *http2PingTestProxy {
 	t.Helper()
+	return newHTTP2FrameTestProxy(t, ackDelay, nil)
+}
+
+func newHTTP2FrameTestProxy(t *testing.T, ackDelay time.Duration, onConnect http2TestConnectHandler) *http2PingTestProxy {
+	t.Helper()
 	certificateSource := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	certificates := certificateSource.TLS.Certificates
 	roots := x509.NewCertPool()
@@ -141,7 +149,7 @@ func newHTTP2PingTestProxy(t *testing.T, ackDelay time.Duration) *http2PingTestP
 		t.Fatal(err)
 	}
 	proxy := &http2PingTestProxy{
-		listener: listener, roots: roots, ackDelay: ackDelay,
+		listener: listener, roots: roots, ackDelay: ackDelay, onConnect: onConnect,
 		pings: make(chan uint64, 32), droppedPings: make(chan uint64, 32),
 		closed: make(chan uint64, 32), stop: make(chan struct{}), acceptDone: make(chan struct{}),
 		connections: make(map[net.Conn]struct{}),
@@ -234,6 +242,13 @@ func (proxy *http2PingTestProxy) serve(t *testing.T, connection net.Conn, id uin
 			if frame.PseudoValue("method") != http.MethodConnect || frame.PseudoValue("authority") != "service.example:443" {
 				t.Errorf("unexpected H2 request: method=%q authority=%q", frame.PseudoValue("method"), frame.PseudoValue("authority"))
 				return
+			}
+			if proxy.onConnect != nil {
+				var handled bool
+				handled, err = proxy.onConnect(id, frame, framer)
+				if handled || err != nil {
+					break
+				}
 			}
 			var headers bytes.Buffer
 			encoder := hpack.NewEncoder(&headers)

@@ -207,9 +207,12 @@ type Transport struct {
 var (
 	errClientConnClosed         = errors.New("http2: client conn is closed")
 	errClientConnNotEstablished = errors.New("http2: client conn could not be established")
-	errClientConnGotGoAway      = errors.New("http2: Transport received Server's graceful shutdown GOAWAY")
-	errClientConnForceClosed    = errors.New("http2: client connection force closed via ClientConn.Close")
-	errClientConnUnusable       = errors.New("http2: client conn not usable")
+	// ErrUnprocessedConnect identifies a streaming CONNECT excluded by a NO_ERROR
+	// GOAWAY before response headers. Its caller owns any setup retry.
+	ErrUnprocessedConnect    = errors.New("http2: CONNECT unprocessed during graceful GOAWAY")
+	errClientConnGotGoAway   = errors.New("http2: Transport received Server's graceful shutdown GOAWAY")
+	errClientConnForceClosed = errors.New("http2: client connection force closed via ClientConn.Close")
+	errClientConnUnusable    = errors.New("http2: client conn not usable")
 )
 
 // ClientConnPool manages a pool of HTTP/2 client connections.

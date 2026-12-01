@@ -209,6 +209,19 @@ func (manager *http2ConnectManager) dial(ctx context.Context, target *config.Tar
 	if target == nil || target.ConnectProxy == nil {
 		return nil, errors.New("HTTP/2 CONNECT target is not configured")
 	}
+	connection, err := manager.dialOnce(ctx, target, destination)
+	if !errors.Is(err, xhttp2.ErrUnprocessedConnect) {
+		return connection, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// The peer excluded this stream from a graceful GOAWAY. The caller has
+	// not received a tunnel or written payload. Retry with a fresh pipe once.
+	return manager.dialOnce(ctx, target, destination)
+}
+
+func (manager *http2ConnectManager) dialOnce(ctx context.Context, target *config.Target, destination string) (net.Conn, error) {
 	key := http2ConnectTransportKey{
 		address:    target.Address,
 		serverName: target.ConnectProxy.ServerName,

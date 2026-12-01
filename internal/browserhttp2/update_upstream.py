@@ -111,11 +111,25 @@ def transform(path, source):
             'log.Printf("http2: server encoding header %q = %q", k, v)',
             'log.Printf("http2: server encoding header %q = %q", k, debugHeaderValue(k, v))')
     if path == "http2/transport_common.go":
+        source = replace_once(source, "\terrClientConnGotGoAway ",
+            "\t// ErrUnprocessedConnect identifies a streaming CONNECT excluded by a NO_ERROR\n"
+            "\t// GOAWAY before response headers. Its caller owns any setup retry.\n"
+            '\tErrUnprocessedConnect = errors.New("http2: CONNECT unprocessed during graceful GOAWAY")\n'
+            "\terrClientConnGotGoAway ")
         source = replace_once(source, "type Transport struct {\n", "type Transport struct {\n"
             "\t// ChromeProfile enables Moto's explicit HTTP/2 connection profile.\n"
             "\t// It changes advertised receive limits and matching local state together.\n"
             "\tChromeProfile bool\n\n")
     if path == "http2/transport.go":
+        source = replace_once(source, "\tisHead        bool\n",
+            "\tisHead        bool\n\tstreamingConnect bool\n")
+        source = replace_once(source, '\t\tisHead:               req.Method == "HEAD",\n',
+            '\t\tisHead:               req.Method == "HEAD",\n'
+            '\t\tstreamingConnect: req.Method == http.MethodConnect && req.Body != nil && req.Body != http.NoBody && req.GetBody == nil,\n')
+        source = replace_once(source, "\t\tif streamID == 1 && cc.goAway.ErrCode != ErrCodeNo {\n",
+            "\t\tif cs.streamingConnect && !cs.firstByte && cc.goAway.ErrCode == ErrCodeNo {\n"
+            "\t\t\tcs.abortStreamLocked(ErrUnprocessedConnect)\n\t\t\tcontinue\n\t\t}\n"
+            "\t\tif streamID == 1 && cc.goAway.ErrCode != ErrCodeNo {\n")
         source = replace_once(source,
             'log.Printf("http2: Transport encoding header %q = %q", name, value)',
             'log.Printf("http2: Transport encoding header %q = %q", name, debugHeaderValue(name, value))')

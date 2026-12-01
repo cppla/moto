@@ -404,16 +404,16 @@ func TestConnectProxyCompositeFailureGroupsConservatively(t *testing.T) {
 		shared,
 		errConnectProxyProtocolUnavailable,
 	))
-	if got := routeObservationFailureGroup(grouped); got != group {
-		t.Fatalf("shared H3 plus neutral unavailable group = %p, want %p", got, group)
+	if obs, ok := errors.AsType[*routeFailureObservation](grouped); !ok || obs.group != group || obs.partner != nil {
+		t.Fatal("shared H3 plus neutral unavailable lost its single physical group")
 	}
 
 	independent := connectProxyRouteObservationError(errors.Join(
 		shared,
 		errors.New("independent H2 transport failure"),
 	))
-	if got := routeObservationFailureGroup(independent); got != nil {
-		t.Fatalf("shared H3 plus independent H2 failure unexpectedly grouped: %p", got)
+	if _, ok := errors.AsType[*routeFailureObservation](independent); ok {
+		t.Fatal("shared H3 plus independent H2 failure unexpectedly grouped")
 	}
 
 	reachable := connectProxyRouteObservationError(errors.Join(
