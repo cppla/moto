@@ -33,6 +33,15 @@ type http3ConnectionCloseClass struct {
 	normal  bool
 }
 
+func (slot *http3ConnectTransportSlot) closedNormallyWhileIdleLocked(cause error) bool {
+	if cause == nil || !slot.idleObserved || slot.connection == nil || slot.health == http3TransportDegraded {
+		return false
+	}
+	peerClose, ok := errors.AsType[*quic.ApplicationError](cause)
+	return ok && peerClose.Remote && peerClose.ErrorCode == quic.ApplicationErrorCode(http3.ErrCodeNoError) &&
+		slot.connection.ConnectionStats().BytesReceived > slot.idleReceivedBytes
+}
+
 // Never return peer-supplied reason text, server names, reset tokens or frame
 // contents. Local/remote denotes the error initiator, not who caused the fault.
 func classifyHTTP3ConnectionClose(err error, localRequested bool) http3ConnectionCloseClass {

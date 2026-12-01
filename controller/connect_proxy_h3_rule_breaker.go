@@ -970,7 +970,7 @@ func (manager *http3ConnectManager) acquireHTTP3RuleProbationTransport(
 			}
 		}
 	}
-	selected.active++
+	selected.reserveLocked()
 	manager.mu.Unlock()
 	var once sync.Once
 	release := func() {

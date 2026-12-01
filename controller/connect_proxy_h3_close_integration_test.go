@@ -211,6 +211,84 @@ func TestHTTP3PhysicalCloseIntegration(t *testing.T) {
 	}
 }
 
+func TestHTTP3IdlePeerClosePreservesProtocolSelection(t *testing.T) {
+	const rule = "idle-peer-close"
+	for _, test := range []struct {
+		name        string
+		protocols   []string
+		wantH2Dials int
+	}{
+		{"H3 stays preferred", []string{"h3", "h2"}, 0},
+		{"H3 remains available after H2 fails", []string{"h2", "h3"}, 3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			endpoint, roots, peers, connections := startHTTP3CloseObservationServer(t, "", 0)
+			manager := newConnectProxyManager()
+			t.Cleanup(manager.close)
+			core, observed := observer.New(zapcore.DebugLevel)
+			manager.h3.logger = zap.New(core)
+			manager.h3.newTransport = func(key http3ConnectTransportKey, owner context.Context) *http3.Transport {
+				transport := newHTTP3ConnectTransportWithOwner(key, owner)
+				transport.TLSClientConfig.RootCAs = roots
+				return transport
+			}
+			h2Dials := 0
+			manager.dialers[config.ConnectProxyH2] = func(context.Context, *config.Target, string) (net.Conn, error) {
+				h2Dials++
+				return nil, errors.New("H2 unavailable")
+			}
+			target := &config.Target{Address: endpoint, ConnectProxy: &config.ConnectProxyConfig{Protocols: test.protocols}}
+			key := http3ConnectKey(target)
+
+			for request := 1; request <= 3; request++ {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				tunnel, err := manager.dialForRule(ctx, rule, target, "echo.example:443")
+				cancel()
+				if err != nil {
+					t.Fatalf("CONNECT %d: %v", request, err)
+				}
+				timer := time.AfterFunc(3*time.Second, func() { _ = tunnel.Close() })
+				assertConnectTunnelEcho(t, tunnel, "before idle close")
+				timer.Stop()
+				_ = tunnel.Close()
+				if request == 3 {
+					break
+				}
+				var peer *quic.Conn
+				select {
+				case peer = <-peers:
+				case <-time.After(3 * time.Second):
+					t.Fatal("H3 server did not receive CONNECT on a new physical connection")
+				}
+				observed.TakeAll()
+				if err := peer.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), ""); err != nil {
+					t.Fatal(err)
+				}
+				// The diagnostic is emitted after the routing callbacks have finished.
+				closeFields := waitHTTP3PhysicalCloseEntry(t, observed, endpoint, 3*time.Second).ContextMap()
+				if closeFields["closeCode"] != uint64(http3.ErrCodeNoError) || closeFields["activeTunnelsAtObservation"] != int64(0) {
+					t.Fatalf("unexpected physical close after CONNECT %d: %v", request, closeFields)
+				}
+				manager.h3FallbackMu.Lock()
+				state := manager.h3Fallback[key]
+				if state != nil && (state.degradationStrikes != 0 || state.pending || state.failures != 0) {
+					t.Errorf("idle close after CONNECT %d changed H3 route health: strikes=%d pending=%t failures=%d",
+						request, state.degradationStrikes, state.pending, state.failures)
+				}
+				manager.h3FallbackMu.Unlock()
+			}
+			if got := connections.Load(); got != 3 || h2Dials != test.wantH2Dials {
+				t.Fatalf("physical H3 connections=%d H2 attempts=%d, want 3/%d", got, h2Dials, test.wantH2Dials)
+			}
+			manager.h3RuleBreaker.mu.Lock()
+			defer manager.h3RuleBreaker.mu.Unlock()
+			if state := manager.h3RuleBreaker.rules[rule]; state != nil && len(state.recent) != 0 {
+				t.Errorf("idle closes produced %d rule-level degradation events", len(state.recent))
+			}
+		})
+	}
+}
+
 func waitHTTP3PhysicalCloseEntry(t *testing.T, observed *observer.ObservedLogs, endpoint string, timeout time.Duration) observer.LoggedEntry {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

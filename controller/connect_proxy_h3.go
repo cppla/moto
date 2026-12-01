@@ -69,6 +69,8 @@ type http3ConnectTransportSlot struct {
 	connection         http3StatsConnection
 	connectionID       uint64
 	generationID       uint64
+	idleObserved       bool
+	idleReceivedBytes  uint64
 	remoteIP           string
 	closeObservation   *http3ConnectionCloseObservation
 	detector           *http3DegradationDetector
@@ -513,7 +515,7 @@ func (manager *http3ConnectManager) acquireTransport(
 			return nil, nil, nil, createErr
 		}
 	}
-	selected.active++
+	selected.reserveLocked()
 	manager.mu.Unlock()
 
 	var releaseOnce sync.Once
@@ -551,7 +553,7 @@ func (manager *http3ConnectManager) acquireHTTP3CandidateRetrySource(
 		manager.mu.Unlock()
 		return nil, nil, nil, errHTTP3CandidateRetrySourceUnavailable
 	}
-	source.active++
+	source.reserveLocked()
 	manager.mu.Unlock()
 
 	var releaseOnce sync.Once
@@ -576,6 +578,26 @@ func http3TransportHealthRank(health http3TransportHealth) int {
 	}
 }
 
+func (slot *http3ConnectTransportSlot) reserveLocked() {
+	// A request arriving after physical close belongs to the next dial. Keep
+	// the idle evidence until the old generation's watcher has run.
+	if slot.active == 0 && slot.connection != nil && slot.connection.Context().Err() == nil {
+		slot.idleObserved = false
+	}
+	slot.active++
+}
+
+// Called at the beginning of an idle interval, under manager.mu. A later
+// remote CLOSE datagram must advance BytesReceived beyond this point. quic-go
+// accounts for the datagram before it wakes interrupted streams, which may
+// release their leases even before the connection Context is canceled.
+func (slot *http3ConnectTransportSlot) observeIdleLocked() {
+	if slot.connection != nil && slot.connection.Context().Err() == nil {
+		slot.idleReceivedBytes = slot.connection.ConnectionStats().BytesReceived
+		slot.idleObserved = true
+	}
+}
+
 func (manager *http3ConnectManager) releaseTransport(
 	key http3ConnectTransportKey,
 	slot *http3ConnectTransportSlot,
@@ -587,6 +609,9 @@ func (manager *http3ConnectManager) releaseTransport(
 	manager.mu.Lock()
 	if slot.active > 0 {
 		slot.active--
+		if slot.active == 0 {
+			slot.observeIdleLocked()
+		}
 	}
 	if slot.active == 0 {
 		remove := manager.retired || slot.lifecycle == http3TransportDraining || slot.lifecycle == http3TransportFailed

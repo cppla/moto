@@ -156,6 +156,11 @@ func (manager *http3ConnectManager) observeHTTP3PhysicalDial(
 	}
 	slot.connection = connection
 	slot.connectionID++
+	slot.idleObserved = false
+	if slot.active == 0 {
+		// A detached handshake can finish after its last caller leaves.
+		slot.observeIdleLocked()
+	}
 	manager.nextGenerationID++
 	if manager.nextGenerationID == 0 {
 		manager.nextGenerationID++
@@ -395,6 +400,21 @@ func (manager *http3ConnectManager) applyHTTP3DegradationSample(
 		slot.connection != snapshot.connection || slot.connectionID != snapshot.connectionID ||
 		slot.lifecycle != http3TransportServing {
 		manager.mu.Unlock()
+		return
+	}
+	if slot.closedNormallyWhileIdleLocked(sample.ConnectionErr) {
+		// Retire this generation without a target or rule degradation event.
+		// Invalidate outstanding sampler snapshots before releasing the lock.
+		slot.connection = nil
+		slot.lifecycle = http3TransportDraining
+		closeNow := slot.active == 0
+		if closeNow {
+			manager.removeSlotLocked(snapshot.key, slot)
+		}
+		manager.mu.Unlock()
+		if closeNow {
+			slot.close()
+		}
 		return
 	}
 	if slot.detector == nil {
