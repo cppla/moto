@@ -8,7 +8,7 @@
       "version": "v1.8.3-0.20261006222701-ff1b50fbbe9a",
       "replacement": {
         "module": "github.com/cppla/utls",
-        "version": "v0.0.0-20261009031926-14c2a4cb1403"
+        "version": "v0.0.0-20261202033727-da5aefc8cfac"
       },
       "advisory": {
         "module": "github.com/refraction-networking/utls",
@@ -21,7 +21,7 @@
       "version": "v0.63.1-0.20261004180939-a10df75c260c",
       "replacement": {
         "module": "github.com/cppla/quic-go",
-        "version": "v0.63.1-0.20261009113701-3a0e2cdb87a8"
+        "version": "v0.63.1-0.20261202035753-043c58c83808"
       },
       "advisory": {
         "module": "github.com/quic-go/quic-go",
