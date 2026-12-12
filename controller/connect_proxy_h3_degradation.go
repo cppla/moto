@@ -75,6 +75,7 @@ type http3DegradationSignals struct {
 	Sampled          bool
 	Warmup           bool
 	EnoughTraffic    bool
+	WindowReset      bool
 	LossCounterReset bool
 
 	BaselineRTT  time.Duration
@@ -202,12 +203,31 @@ func (detector *http3DegradationDetector) observe(sample http3DegradationSample)
 
 	detector.updateBaseline(sample.Stats, sample.HistoricalBaselineRTT)
 	signals := detector.baseSignals(sample, true)
+	// A late ACK can reduce the loss counters. Current RTT and pending I/O
+	// remain meaningful even when no safe window delta can be computed.
+	signals.RTTBad = signals.RTTThreshold > 0 && signals.SmoothedRTT > signals.RTTThreshold
+	signals.BlockedWrite = sample.BlockedWrites > 0
+	signals.BlockedWrites = sample.BlockedWrites
+	signals.BlockedReads = sample.BlockedReads
+	signals.PeakBlockedWrites = max(sample.BlockedWrites, sample.PeakBlockedWrites)
+	signals.OldestBlockedFor = sample.OldestBlockedFor
+	signals.OldestReadBlockedFor = sample.OldestReadBlockedFor
+	if !sample.LastPayloadProgressAt.IsZero() && !sample.LastPayloadProgressAt.After(sample.At) {
+		signals.LastProgressFor = sample.At.Sub(sample.LastPayloadProgressAt)
+	}
+	signals.PayloadDemand = signals.BlockedWrite
+	explicitBlock := sample.LongBlockedWrites >= 2 ||
+		signals.BlockedWrites >= 1 && signals.OldestBlockedFor >= http3DegradationSingleWriteBlock
+	progressStalled := sample.LongBlockedWrites >= 2 && signals.LastProgressFor >= http3DegradationMultiWriteBlock ||
+		signals.BlockedWrites >= 1 && signals.LastProgressFor >= http3DegradationSingleWriteBlock
+	signals.ClearWriteBlock = explicitBlock || progressStalled
+
 	if countersMovedBackward(sample, detector.lastStats, detector.lastPayload, detector.lastPayloadRead) {
-		lossReset := sample.Stats.BytesLost < detector.lastStats.BytesLost ||
+		signals.WindowReset = true
+		signals.LossCounterReset = sample.Stats.BytesLost < detector.lastStats.BytesLost ||
 			sample.Stats.PacketsLost < detector.lastStats.PacketsLost
 		detector.resetWindow(sample)
-		signals.LossCounterReset = lossReset
-		signals.ConsecutiveWindows = 0
+		signals.classify()
 		return detector.liveDecision(signals)
 	}
 
@@ -238,16 +258,6 @@ func (detector *http3DegradationDetector) observe(sample http3DegradationSample)
 	}
 	wireBytes := saturatingAdd(window.bytesSent, window.bytesReceived)
 	signals.EnoughTraffic = window.packetsSent >= http3DegradationMinPackets || window.bytesSent >= http3DegradationMinBytes
-	signals.BlockedWrite = sample.BlockedWrites > 0
-	signals.BlockedWrites = sample.BlockedWrites
-	signals.BlockedReads = sample.BlockedReads
-	signals.PeakBlockedWrites = max(sample.BlockedWrites, sample.PeakBlockedWrites)
-	signals.OldestBlockedFor = sample.OldestBlockedFor
-	signals.OldestReadBlockedFor = sample.OldestReadBlockedFor
-	if !sample.LastPayloadProgressAt.IsZero() && !sample.LastPayloadProgressAt.After(sample.At) {
-		signals.LastProgressFor = sample.At.Sub(sample.LastPayloadProgressAt)
-	}
-	signals.PayloadDemand = signals.BlockedWrite
 	signals.LossRate = http3DegradationLossRate(window)
 	// The minimum outbound sample gate applies only to loss. RTT and explicit
 	// application stalls remain useful on low-volume interactive connections.
@@ -255,7 +265,6 @@ func (detector *http3DegradationDetector) observe(sample http3DegradationSample)
 		signals.LossBad = signals.LossRate > http3DegradationSoftLossRate
 		signals.SevereLoss = signals.LossRate > http3DegradationSevereLossRate
 	}
-	signals.RTTBad = signals.RTTThreshold > 0 && signals.SmoothedRTT > signals.RTTThreshold
 	signals.PayloadBytesPerSecond = http3DegradationPayloadRate(detector.window)
 	signals.HealthyBytesPerSecond = detector.healthyPayloadRate
 	if signals.PayloadDemand && detector.healthyPayloadRate > 0 && signals.OldestBlockedFor >= http3DegradationMultiWriteBlock {
@@ -264,12 +273,7 @@ func (detector *http3DegradationDetector) observe(sample http3DegradationSample)
 	if signals.PayloadDemand && wireBytes >= http3DegradationMinBytes && signals.OldestBlockedFor >= http3DegradationMultiWriteBlock {
 		signals.WireWaste = float64(window.payloadBytes) < float64(wireBytes)*http3DegradationWireEfficiency
 	}
-	explicitBlock := sample.LongBlockedWrites >= 2 ||
-		signals.BlockedWrites >= 1 && signals.OldestBlockedFor >= http3DegradationSingleWriteBlock
-	progressStalled := sample.LongBlockedWrites >= 2 && signals.LastProgressFor >= http3DegradationMultiWriteBlock ||
-		signals.BlockedWrites >= 1 && signals.LastProgressFor >= http3DegradationSingleWriteBlock
-	signals.ClearWriteBlock = explicitBlock || progressStalled
-	signals.PayloadStalled = signals.PayloadDemand && (signals.ClearWriteBlock || signals.ThroughputLow || signals.WireWaste)
+	signals.classify()
 	detector.observeUDPBlackhole(sample, delta, sampleGap, &signals)
 
 	// Learn an application-throughput baseline only from busy, unblocked and
@@ -282,16 +286,6 @@ func (detector *http3DegradationDetector) observe(sample http3DegradationSample)
 			detector.healthyPayloadRate = detector.healthyPayloadRate*0.8 + signals.PayloadBytesPerSecond*0.2
 		}
 		signals.HealthyBytesPerSecond = detector.healthyPayloadRate
-	}
-
-	if signals.RTTBad {
-		signals.BadSignalCount++
-	}
-	if signals.LossBad {
-		signals.BadSignalCount++
-	}
-	if signals.PayloadStalled {
-		signals.BadSignalCount++
 	}
 
 	if signals.Warmup {
@@ -338,6 +332,20 @@ func (detector *http3DegradationDetector) observe(sample http3DegradationSample)
 		return detector.latched
 	}
 	return http3DegradationDecision{Signals: signals}
+}
+
+func (signals *http3DegradationSignals) classify() {
+	signals.PayloadStalled = signals.PayloadDemand && (signals.ClearWriteBlock || signals.ThroughputLow || signals.WireWaste)
+	signals.BadSignalCount = 0
+	if signals.RTTBad {
+		signals.BadSignalCount++
+	}
+	if signals.LossBad {
+		signals.BadSignalCount++
+	}
+	if signals.PayloadStalled {
+		signals.BadSignalCount++
+	}
 }
 
 func (detector *http3DegradationDetector) liveDecision(signals http3DegradationSignals) http3DegradationDecision {

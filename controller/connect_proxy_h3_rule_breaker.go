@@ -845,7 +845,9 @@ func (breaker *http3RuleBreaker) noteSample(event http3RuleSampleEvent) {
 		if !signals.Sampled {
 			continue
 		}
-		healthy := !signals.Warmup && !signals.RTTBad && !signals.LossBad &&
+		// A counter discontinuity invalidates the loss window. Require a
+		// fresh run of healthy observations before leaving probation.
+		healthy := !signals.WindowReset && !signals.Warmup && !signals.RTTBad && !signals.LossBad &&
 			!signals.PayloadStalled && signals.BlockedWrites == 0
 		if healthy && (probe.lastHealthyAt.IsZero() || event.at.Sub(probe.lastHealthyAt) >= http3DegradationSampleInterval) {
 			probe.healthySamples++

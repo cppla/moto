@@ -8,10 +8,12 @@ import (
 	"moto/config"
 	"net"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -1113,6 +1115,90 @@ func TestFreshBoostReleasesPeriodicExplorerAfterAdmissionFailure(t *testing.T) {
 		t.Fatal("admission failure leaked periodic exploration lease")
 	}
 	runtime.routes.releaseExploration(lease)
+}
+
+func TestFreshBoostRecoveryTimeoutLeavesHealthyFallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newBoostPublicationFixture(t)
+		f.rule.Timeout = 1000
+		for _, target := range f.rule.Targets {
+			target.ConnectProxy.Protocols = []string{config.ConnectProxyH2, config.ConnectProxyH3}
+		}
+		a, b := f.rule.Targets[0].Address, f.rule.Targets[1].Address
+		started := time.Now()
+		tripRouteInRegistry(t, f.runtime.routes, f.rule, a, started.Add(-routeInitialCooldown-time.Second))
+		f.runtime.storeBoostWinner(boostRuleKey(f.rule), b)
+		f.reversed.Store(true) // Only B can establish a tunnel.
+		dial := f.runtime.connectProxy.dialers[config.ConnectProxyH2]
+		var attempts []string
+		for _, protocol := range f.rule.Targets[0].ConnectProxy.Protocols {
+			f.runtime.connectProxy.dialers[protocol] = func(ctx context.Context, target *config.Target, dest string) (net.Conn, error) {
+				attempts = append(attempts, target.Address+"/"+protocol)
+				return dial(ctx, target, dest)
+			}
+		}
+		client, _, _ := f.start(false)
+		status := readBoostPublicationReply(t, client)
+		if status != http.StatusOK || !slices.Equal(attempts, []string{a + "/h2", a + "/h3", b + "/h2"}) {
+			t.Fatalf("CONNECT status=%d attempts=%v, want both probe protocols then healthy H2", status, attempts)
+		}
+		if elapsed := time.Since(started); elapsed != 750*time.Millisecond {
+			t.Fatalf("fallback after %v, want 750ms of the 1s decision budget", elapsed)
+		}
+		proveBoostPublicationRelay(t, client, f.peer(t))
+	})
+}
+
+func TestFreshBoostRecoveryKeepsBudgetWithoutHealthyFallback(t *testing.T) {
+	for _, scenario := range []string{"only-target", "cooling", "unhealthy", "penalized", "raw-tcp"} {
+		t.Run(scenario, func(t *testing.T) {
+			runtime := newRoutingRuntime()
+			defer runtime.stopBackground()
+			rule := boostTestRule(t.Name(), "127.0.0.1:18130", "a:443", "b:443")
+			rule.Protocol = config.ProtocolSOCKS5
+			now := time.Now()
+			switch scenario {
+			case "only-target":
+				rule.Targets = rule.Targets[:1]
+			case "cooling":
+				tripRouteInRegistry(t, runtime.routes, rule, "b:443", now)
+			case "unhealthy":
+				rule.HealthCheck = &config.HealthCheckConfig{FailureThreshold: 1, SuccessThreshold: 1}
+				runtime.health.observe(activeHealthKey{rule: rule, address: "b:443"}, *rule.HealthCheck, false)
+			case "penalized":
+				runtime.routes.protocolPenaltySource = func(_ *config.Rule, target *config.Target, _ time.Time) time.Duration {
+					if target.Address == "b:443" {
+						return time.Second
+					}
+					return 0
+				}
+			case "raw-tcp":
+				rule.Protocol = ""
+			}
+			tripRouteInRegistry(t, runtime.routes, rule, "a:443", now.Add(-routeInitialCooldown-time.Second))
+			lease := runtime.claimBoostRecoveryProbe(rule, now)
+			defer runtime.releaseBoostRecoveryProbe(rule, lease)
+			if lease.address != "a:443" {
+				t.Fatalf("expected a single recovery probe, got %+v", lease)
+			}
+			deadline := now.Add(time.Second)
+			ctx, cancel := context.WithDeadline(t.Context(), deadline)
+			defer cancel()
+			dial := func(ctx context.Context, address string) (net.Conn, error) {
+				if got, ok := ctx.Deadline(); !ok || !got.Equal(deadline) || address != "a:443" {
+					t.Errorf("target %q deadline %v, want a:443 with full deadline %v", address, got, deadline)
+				}
+				conn, peer := net.Pipe()
+				_ = peer.Close()
+				return conn, nil
+			}
+			winner, err := runtime.raceBoostTargetsPreparedWithRecovery(ctx, rule, dial, nil, lease)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = winner.conn.Close()
+		})
+	}
 }
 
 func TestFreshBoostRecoveryProbeFinishesBeforeSingleHealthyFallback(t *testing.T) {

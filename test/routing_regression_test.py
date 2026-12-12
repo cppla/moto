@@ -37,6 +37,8 @@ NAMES = sorted([
     "TestCachedBoostSlowPrimaryLaunchesHedgeOnSignalAndCancelsLoser",
     "TestFreshBoostSOCKS5UsesStaleExplorerInTopTwo",
     "TestFreshBoostRecoveryProbeFinishesBeforeSingleHealthyFallback",
+    "TestFreshBoostRecoveryTimeoutLeavesHealthyFallback",
+    "TestFreshBoostRecoveryKeepsBudgetWithoutHealthyFallback",
     "TestFreshBoostTargetSaturationReturnsAttemptBudget",
     "TestRaceBoostTargetsClosesEveryLoser",
     "TestRaceBoostTargetsHonorsCancellation",
@@ -51,6 +53,9 @@ NAMES = sorted([
     "TestRouteHealthIgnoresOutOfOrderPreCircuitResults",
     "TestHTTP3RepeatedDegradationUsesH2CooldownAndHalfOpenRecovery",
     "TestHTTP3DegradationCooldownRequiresReachableHTTP2",
+    "TestHTTP3DegradationEarlyTickPreservesPoolSelection",
+    "TestHTTP3DegradationLossCounterRollbackResetsWindow",
+    "TestHTTP3RuleBreakerProbationLossCorrectionCannotRecover",
     "TestHTTP3RuleBreakerDifferentIPsRequireDataPlaneProbation",
     "TestHTTP3RuleRecoveryDueEvictsH2OnlyCacheForMixedCanary",
     "TestHTTP3UDPBlackholeStaleGenerationCannotCommitCooldown",
@@ -62,6 +67,7 @@ NAMES = sorted([
     "TestConcurrentReloadAndConnectionsUseWholeGenerations",
     "TestHTTP2ConnectPingProductionDefaults",
     "TestHTTP2ConnectPingTimeoutClosesSharedConnectionAndReconnects",
+    "TestHTTP2ConnectResponseContentLength",
     "TestHTTP2SharedTLSSetupFailureCountsOncePerRoute",
     "TestHTTP2SharedSetupWaiterDeadlineCountsOncePerRoute",
     "TestHTTP2SharedSetupCommonDeadlineRetainsPhysicalIdentity",
@@ -157,7 +163,7 @@ class RoutingRegressionTests(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
 
     def test_fixed_selection_matches_only_the_pinned_tests(self):
-        self.assertEqual(len(NAMES), 51)
+        self.assertEqual(len(NAMES), 57)
         self.assertEqual(RUNNER.REQUIRED_TESTS, set(NAMES))
         for name in NAMES:
             self.assertIsNotNone(re.fullmatch(RUNNER.TEST_PATTERN, name))

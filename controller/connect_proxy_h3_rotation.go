@@ -422,17 +422,22 @@ func (manager *http3ConnectManager) applyHTTP3DegradationSample(
 	}
 	sample.HistoricalBaselineRTT = manager.healthyRTT[snapshot.key]
 	decision := slot.detector.observe(sample)
+	if !decision.Signals.Sampled && sample.ConnectionErr == nil {
+		// Keep the last quality evidence across early ticks, but never
+		// publish it as another healthy sample to the rule breaker.
+		decision.Signals = slot.lastDecision.Signals
+		decision.Signals.Sampled = false
+	}
 	slot.lastDecision = decision
-	if decision.Signals.Sampled && !decision.Signals.Warmup && !decision.Signals.RTTBad &&
-		!decision.Signals.LossBad && !decision.Signals.PayloadStalled && sample.Stats.MinRTT > 0 {
+	signals := decision.Signals
+	if signals.Sampled && !signals.WindowReset && !signals.Warmup && !signals.RTTBad &&
+		!signals.LossBad && !signals.PayloadStalled && sample.Stats.MinRTT > 0 {
 		manager.learnHealthyHTTP3RTTLocked(snapshot.key, sample.Stats.MinRTT)
 	}
 	if !decision.Rotate {
-		if decision.Signals.Warmup {
-			slot.health = http3TransportHealthy
-		} else if decision.Signals.BadSignalCount > 0 {
+		if !signals.Warmup && signals.BadSignalCount > 0 {
 			slot.health = http3TransportSuspect
-		} else {
+		} else if signals.Sampled && !signals.WindowReset {
 			slot.health = http3TransportHealthy
 		}
 		manager.mu.Unlock()

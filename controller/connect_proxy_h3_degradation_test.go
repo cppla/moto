@@ -190,12 +190,18 @@ func TestHTTP3DegradationLossCounterRollbackResetsWindow(t *testing.T) {
 	stats.PacketsLost = 50
 	stats.BytesLost = 50 << 10
 	decision := detector.observe(http3DegradationSample{
-		At:            start.Add(3 * http3DegradationSampleInterval),
-		Stats:         stats,
-		BlockedWrites: 1,
+		At:               start.Add(3 * http3DegradationSampleInterval),
+		Stats:            stats,
+		BlockedWrites:    1,
+		OldestBlockedFor: http3DegradationSingleWriteBlock,
 	})
 	if decision.Rotate || !decision.Signals.LossCounterReset {
 		t.Fatalf("rollback decision = %+v, want a non-rotating reset", decision)
+	}
+	if signals := decision.Signals; !signals.RTTBad || signals.BlockedWrites != 1 ||
+		!signals.ClearWriteBlock || !signals.PayloadStalled || signals.BadSignalCount != 2 ||
+		signals.LossBad || signals.EnoughTraffic || signals.UDPBlackhole {
+		t.Fatalf("rollback must preserve live RTT and stall evidence only: %+v", signals)
 	}
 	if decision.Signals.ConsecutiveWindows != 0 || len(detector.window) != 0 {
 		t.Fatalf("rollback retained state: decision=%+v window=%d", decision, len(detector.window))

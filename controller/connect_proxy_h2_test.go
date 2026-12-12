@@ -17,8 +17,45 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/net/http2/hpack"
 	xhttp2 "moto/internal/browserhttp2"
 )
+
+func TestHTTP2ConnectResponseContentLength(t *testing.T) {
+	for _, tc := range []struct{ status, length string }{
+		{"200", "0"}, {"200", "3"}, {"204", "3"}, {"403", "3"},
+	} {
+		t.Run(tc.status+"_length_"+tc.length, func(t *testing.T) {
+			// Write the headers directly. net/http would enforce the advertised
+			// body length on the server before our tunnel could receive DATA.
+			proxy := newHTTP2FrameTestProxy(t, 0, func(_ uint64, h *xhttp2.MetaHeadersFrame, f *xhttp2.Framer) (bool, error) {
+				var block bytes.Buffer
+				encoder := hpack.NewEncoder(&block)
+				if err := encoder.WriteField(hpack.HeaderField{Name: ":status", Value: tc.status}); err != nil {
+					return true, err
+				}
+				if err := encoder.WriteField(hpack.HeaderField{Name: "content-length", Value: tc.length}); err != nil {
+					return true, err
+				}
+				return true, f.WriteHeaders(xhttp2.HeadersFrameParam{StreamID: h.StreamID, BlockFragment: block.Bytes(), EndHeaders: true})
+			})
+			manager, target := proxy.newManager(t)
+			if tc.status == "403" {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				tunnel, err := manager.dial(ctx, target, "service.example:443")
+				var status *connectProxyStatusError
+				if tunnel != nil || !errors.As(err, &status) || status.statusCode != http.StatusForbidden {
+					t.Fatalf("expected CONNECT rejection, got tunnel=%v, err=%v", tunnel, err)
+				}
+				return
+			}
+			tunnel := dialHTTP2PingTestTunnel(t, manager, target)
+			assertHTTP2PingTestEcho(t, tunnel, "tunnel payload")
+			assertHTTP2PingTestEcho(t, tunnel, "still open")
+		})
+	}
+}
 
 func TestHTTP2ConnectTunnelBasicAuthAndServerFirstData(t *testing.T) {
 	const (

@@ -962,6 +962,13 @@ func (runtime *routingRuntime) raceBoostTargetsPreparedWithAdmissionAndRecovery(
 					// Any protocol setup runs after release under the decision context.
 					conn, err := func() (net.Conn, error) {
 						defer releaseDial()
+						if candidate.recoveryProbe {
+							if deadline, ok := runtime.boostRecoveryDeadline(dialCtx, rule, addr, started); ok {
+								probeCtx, cancelProbe := context.WithDeadline(dialCtx, deadline)
+								defer cancelProbe()
+								return dial(probeCtx, addr)
+							}
+						}
 						return dial(dialCtx, addr)
 					}()
 					if err == nil && conn == nil {
@@ -1189,6 +1196,26 @@ func boostDecisionTimeout(rule *config.Rule) time.Duration {
 		return dialTimeout
 	}
 	return time.Duration(rule.Timeout) * time.Millisecond
+}
+
+// A half-open target probes its protocols serially, without a parallel hedge.
+// Reserve the last quarter of the remaining CONNECT budget for one ordinary
+// fallback. A sole viable target still gets the full decision deadline.
+func (runtime *routingRuntime) boostRecoveryDeadline(ctx context.Context, rule *config.Rule, recovering string, now time.Time) (time.Time, bool) {
+	deadline, ok := ctx.Deadline()
+	if !ok || !deadline.After(now) || !config.IsConnectProtocol(rule.Protocol) {
+		return time.Time{}, false
+	}
+	for _, target := range rule.Targets {
+		if target == nil || target.Address == "" || target.Address == recovering ||
+			runtime.health.unhealthy(rule, target.Address) {
+			continue
+		}
+		if !runtime.routes.snapshot(rule, target.Address, now).CircuitOpen && runtime.routes.protocolPenalty(rule, target, now) == 0 {
+			return deadline.Add(-deadline.Sub(now) / 4), true
+		}
+	}
+	return time.Time{}, false
 }
 
 // boostRecoveryPolicy snapshots the routes that could make progress in this

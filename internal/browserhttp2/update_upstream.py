@@ -122,10 +122,16 @@ def transform(path, source):
             "\tChromeProfile bool\n\n")
     if path == "http2/transport.go":
         source = replace_once(source, "\tisHead        bool\n",
-            "\tisHead        bool\n\tstreamingConnect bool\n")
+            "\tisHead        bool\n\tisConnect bool\n\tstreamingConnect bool\n")
         source = replace_once(source, '\t\tisHead:               req.Method == "HEAD",\n',
             '\t\tisHead:               req.Method == "HEAD",\n'
+            '\t\tisConnect: req.Method == http.MethodConnect,\n'
             '\t\tstreamingConnect: req.Method == http.MethodConnect && req.Body != nil && req.Body != http.NoBody && req.GetBody == nil,\n')
+        source = replace_once(source, '\tif clens, ok := res.Header["Content-Length"]; ok {\n',
+            '\t// RFC 9110 section 9.3.6: DATA after a successful CONNECT carries tunnel bytes.\n'
+            '\tif cs.isConnect && statusCode >= 200 && statusCode < 300 {\n'
+            '\t\tdelete(res.Header, "Content-Length")\n'
+            '\t} else if clens, ok := res.Header["Content-Length"]; ok {\n')
         source = replace_once(source, "\t\tif streamID == 1 && cc.goAway.ErrCode != ErrCodeNo {\n",
             "\t\tif cs.streamingConnect && !cs.firstByte && cc.goAway.ErrCode == ErrCodeNo {\n"
             "\t\t\tcs.abortStreamLocked(ErrUnprocessedConnect)\n\t\t\tcontinue\n\t\t}\n"

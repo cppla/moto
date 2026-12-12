@@ -37,6 +37,10 @@ For a streaming CONNECT with no response headers, a graceful GOAWAY whose
 last stream ID excludes the request reports `ErrUnprocessedConnect`. Moto
 can then retry setup once with a fresh pipe within the original deadline.
 
+On a 2xx CONNECT response, the client ignores `Content-Length` before setting
+the stream read limit (RFC 9110 section 9.3.6). Tunnel data runs until stream
+closure. Other responses retain upstream length validation.
+
 The Chrome profile advertises a 256 KiB maximum header list. Moto separately
 retains its smaller CONNECT response acceptance limit; that application policy
 must not be implemented by lying about the decoder's advertised capacity.

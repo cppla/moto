@@ -74,7 +74,8 @@ func TestHTTP3RuleBreakerDifferentIPsRequireDataPlaneProbation(t *testing.T) {
 	}
 }
 
-func TestHTTP3RuleBreakerProbationIgnoresEarlyUnsampledTicks(t *testing.T) {
+func startHTTP3RuleSamplingProbation(t *testing.T) (*http3RuleBreaker, http3ConnectTransportKey, http3RuleProbationBinding, time.Time) {
+	t.Helper()
 	now := time.Date(2026, 8, 28, 12, 30, 0, 0, time.UTC)
 	breaker := newHTTP3RuleBreaker(func() time.Time { return now })
 	key := http3ConnectTransportKey{address: "proxy.example:443"}
@@ -100,7 +101,42 @@ func TestHTTP3RuleBreakerProbationIgnoresEarlyUnsampledTicks(t *testing.T) {
 	if !breaker.establish("mixed", token, key, binding) {
 		t.Fatal("probation binding was rejected")
 	}
-	established := now
+	return breaker, key, binding, now
+}
+
+func TestHTTP3RuleBreakerProbationLossCorrectionCannotRecover(t *testing.T) {
+	breaker, key, binding, established := startHTTP3RuleSamplingProbation(t)
+	detector := newHTTP3DegradationDetector(established)
+	stats := quic.ConnectionStats{
+		MinRTT: 50 * time.Millisecond, SmoothedRTT: 50 * time.Millisecond,
+		PacketsSent: 400, PacketsLost: 1,
+	}
+	detector.observe(http3DegradationSample{At: established, Stats: stats})
+	for elapsed := 26 * time.Second; elapsed <= 36*time.Second; elapsed += http3DegradationSampleInterval {
+		if elapsed == http3RuleProbationMinDuration {
+			// A late ACK invalidates the loss window exactly when the third
+			// healthy sample would otherwise allow the rule to recover.
+			stats.PacketsLost = 0
+		}
+		at := established.Add(elapsed)
+		payload := binding.payloadBytes + http3RuleProbationMinPayload
+		decision := detector.observe(http3DegradationSample{At: at, Stats: stats, PayloadBytes: payload})
+		breaker.noteSample(http3RuleSampleEvent{
+			key: key, generationID: binding.generationID, at: at,
+			stats: stats, payloadBytes: payload, decision: decision,
+		})
+		state := breaker.rules["mixed"]
+		if elapsed < 36*time.Second && state.phase != http3RuleBreakerProbation {
+			t.Fatalf("premature recovery at %s: %+v", elapsed, decision.Signals)
+		}
+	}
+	if state := breaker.rules["mixed"]; state.phase != http3RuleBreakerClosed || state.events["recovered"] != 1 {
+		t.Fatalf("rule did not recover after three fresh samples: %+v", state)
+	}
+}
+
+func TestHTTP3RuleBreakerProbationIgnoresEarlyUnsampledTicks(t *testing.T) {
+	breaker, key, binding, established := startHTTP3RuleSamplingProbation(t)
 	for index, sample := range []struct {
 		elapsed time.Duration
 		sampled bool

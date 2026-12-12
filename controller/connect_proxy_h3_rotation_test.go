@@ -79,6 +79,48 @@ func degradeHTTP3TestSlot(
 	}, http3DegradationSample{At: at, ConnectionErr: errors.New("test QUIC path failed")})
 }
 
+func TestHTTP3DegradationEarlyTickPreservesPoolSelection(t *testing.T) {
+	manager := newHTTP3RotationTestManager(t)
+	key := http3ConnectTransportKey{address: "proxy.example:443"}
+	// Keep the suspect connection less busy, so an incorrect health upgrade
+	// would immediately change which connection receives the next stream.
+	slow := &http3ConnectTransportSlot{transport: &http3.Transport{}, lifecycle: http3TransportServing, limit: 4, active: 1, generationID: 1}
+	fast := &http3ConnectTransportSlot{transport: &http3.Transport{}, lifecycle: http3TransportServing, limit: 4, active: 2, generationID: 2}
+	manager.transports[key] = []*http3ConnectTransportSlot{slow, fast}
+	start := time.Unix(100000, 0)
+	connection := attachHTTP3TestConnection(t, manager, key, slow, start.Add(-time.Minute))
+	attachHTTP3TestConnection(t, manager, key, fast, start.Add(-time.Minute))
+	var sampled int
+	manager.onConnectionSample = func(event http3RuleSampleEvent) {
+		if event.generationID == slow.generationID && event.decision.Signals.Sampled {
+			sampled++
+		}
+	}
+	manager.sampleHTTP3DegradationAt(start)
+	connection.stats.SmoothedRTT = 600 * time.Millisecond
+	slow.pendingWrites.Store(1)
+	manager.sampleHTTP3DegradationAt(start.Add(http3DegradationSampleInterval + time.Millisecond))
+	manager.sampleHTTP3DegradationAt(start.Add(2 * http3DegradationSampleInterval))
+	if signals := slow.lastDecision.Signals; slow.health != http3TransportSuspect || !signals.RTTBad ||
+		signals.BlockedWrites != 1 || signals.Sampled || sampled != 2 {
+		t.Errorf("early tick: health=%s samples=%d signals=%+v", slow.health, sampled, signals)
+	}
+	_, selected, release, err := manager.acquireTransport(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if selected != fast {
+		t.Error("early tick routed a stream to the suspect connection over a healthy peer")
+	}
+	slow.pendingWrites.Store(0)
+	connection.stats.SmoothedRTT = 50 * time.Millisecond
+	manager.sampleHTTP3DegradationAt(start.Add(3 * http3DegradationSampleInterval))
+	if slow.health != http3TransportHealthy || sampled != 3 {
+		t.Fatalf("fresh healthy tick: health=%s samples=%d", slow.health, sampled)
+	}
+}
+
 func TestHTTP3DegradationCreatesExactlyOneWarmingCandidate(t *testing.T) {
 	manager := newHTTP3RotationTestManager(t)
 	key := http3ConnectTransportKey{address: "proxy.example:443", serverName: "proxy.example"}

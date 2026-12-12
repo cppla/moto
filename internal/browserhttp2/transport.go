@@ -293,6 +293,7 @@ type clientStream struct {
 	bufPipe          pipe // buffered pipe with the flow-controlled response payload
 	requestedGzip    bool
 	isHead           bool
+	isConnect        bool
 	streamingConnect bool
 
 	abortOnce sync.Once
@@ -996,6 +997,7 @@ func (cc *ClientConn) internalRoundTrip(req *http.Request, streamf func(*clientS
 		//lint:ignore SA1019 Retain the pinned upstream compatibility path; see UPSTREAM.md.
 		reqCancel:            req.Cancel,
 		isHead:               req.Method == "HEAD",
+		isConnect:            req.Method == http.MethodConnect,
 		streamingConnect:     req.Method == http.MethodConnect && req.Body != nil && req.Body != http.NoBody && req.GetBody == nil,
 		reqBody:              req.Body,
 		reqBodyContentLength: actualContentLength(req),
@@ -2170,7 +2172,10 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 		delete(res.Header, k)
 	}
 	res.ContentLength = -1
-	if clens, ok := res.Header["Content-Length"]; ok {
+	// RFC 9110 section 9.3.6: DATA after a successful CONNECT carries tunnel bytes.
+	if cs.isConnect && statusCode >= 200 && statusCode < 300 {
+		delete(res.Header, "Content-Length")
+	} else if clens, ok := res.Header["Content-Length"]; ok {
 		// Repeated Content-Length values may be collapsed into one only if
 		// they are identical per RFC 9110 Section 8.6.
 		// No need to trim whitespace, HTTP/2 header values must not have
