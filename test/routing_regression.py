@@ -52,6 +52,8 @@ REQUIRED_TESTS = {
     "TestRouteHealthCancelledProbeIsNeutralAndReleasesClaim",
     "TestRouteHealthIgnoresOutOfOrderPreCircuitResults",
     "TestHTTP3RepeatedDegradationUsesH2CooldownAndHalfOpenRecovery",
+    "TestHTTP3CooldownCanceledProbeIgnoresSiblingH2Success",
+    "TestHTTP3CooldownHalfOpenSkipSuccessCommitsIfProbeFails",
     "TestHTTP3DegradationCooldownRequiresReachableHTTP2",
     "TestHTTP3DegradationEarlyTickPreservesPoolSelection",
     "TestHTTP3DegradationLossCounterRollbackResetsWindow",

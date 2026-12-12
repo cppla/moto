@@ -55,11 +55,50 @@ func TestBoostRuleKeyIncludesRouteIdentity(t *testing.T) {
 	differentListener := boostTestRule("duplicate", "127.0.0.1:1002", "one:1", "two:2")
 	differentTargets := boostTestRule("duplicate", "127.0.0.1:1001", "one:1", "three:3")
 
+	if key := boostRuleKey(base); key != "duplicate\x00127.0.0.1:1001\x00boost\x00one:1\x00two:2" {
+		t.Fatalf("unexpected route identity %q", key)
+	}
 	if boostRuleKey(base) == boostRuleKey(differentListener) {
 		t.Fatal("rules with different listeners share a boost cache key")
 	}
 	if boostRuleKey(base) == boostRuleKey(differentTargets) {
 		t.Fatal("rules with different target sets share a boost cache key")
+	}
+}
+
+// Exercise a cached decision through the real route and protocol managers.
+// The upstream is in memory so allocation counts exclude TLS and network I/O.
+func BenchmarkCachedBoostConnect(b *testing.B) {
+	r := newRoutingRuntime()
+	defer r.stopBackground()
+	rule := hedgedBoostTestRule("cached-connect-benchmark", "127.0.0.1:9006",
+		"a.example.net:443", "b.example.net:443", "c.example.net:443", "d.example.net:443")
+	rule.Protocol = config.ProtocolHTTP
+	rule.Timeout = 2000
+	for _, target := range rule.Targets {
+		target.ConnectProxy = &config.ConnectProxyConfig{Protocols: []string{config.ConnectProxyH2, config.ConnectProxyH3}}
+	}
+	r.connectProxy.dialers[config.ConnectProxyH2] = func(context.Context, *config.Target, string) (net.Conn, error) {
+		return &relayEOFConn{}, nil
+	}
+	addr := rule.Targets[0].Address
+	// Keep longer benchmark runs on the same cache-hit path.
+	r.boost.cache.entries[boostRuleKey(rule)] = boostWinnerEntry{addr: addr, expires: time.Now().Add(24 * time.Hour)}
+	ctx := withConnectDestination(b.Context(), "web.example:443")
+	b.ReportAllocs()
+	for b.Loop() {
+		parent, cancel := context.WithTimeout(ctx, boostDecisionTimeout(rule))
+		entry, ok := r.loadUsableBoostWinnerToken(boostRuleKey(rule), rule, time.Now())
+		if !ok {
+			cancel()
+			b.Fatal("cached target missing")
+		}
+		out, err := r.raceCachedBoostTarget(parent, rule, entry.addr, nil)
+		cancel()
+		if err != nil || out.winner.addr != addr || out.hedged {
+			b.Fatalf("unexpected cached decision: winner=%q hedged=%v err=%v", out.winner.addr, out.hedged, err)
+		}
+		_ = out.winner.conn.Close()
 	}
 }
 

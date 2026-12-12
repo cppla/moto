@@ -101,7 +101,12 @@ func boostRuleKey(rule *config.Rule) string {
 	if rule == nil {
 		return "<nil>"
 	}
+	size := len(rule.Name) + len(rule.Listen) + len(rule.Mode) + 2
+	for _, target := range rule.Targets {
+		size += 1 + len(target.Address)
+	}
 	var key strings.Builder
+	key.Grow(size)
 	key.WriteString(rule.Name)
 	key.WriteByte(0)
 	key.WriteString(rule.Listen)

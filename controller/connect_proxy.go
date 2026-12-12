@@ -340,6 +340,12 @@ func (manager *connectProxyManager) dialForRule(ctx context.Context, rule string
 		if protocol == config.ConnectProxyH3 {
 			if errors.Is(err, context.Canceled) {
 				manager.abortHTTP3RuleProbation(rule, ruleProbeToken, "canceled")
+				if useHTTP3Cooldown && ctx.Err() == context.Canceled {
+					// A racing loser is not a failed half-open probe. A sibling
+					// may already have confirmed H2 while this dial was in flight.
+					manager.abandonHTTP3Attempt(target, attemptToken)
+					return nil, ctx.Err()
+				}
 			} else {
 				manager.failHTTP3RuleProbation(rule, ruleProbeToken, connectProxyAttemptOutcome(err))
 			}
@@ -567,9 +573,9 @@ func (manager *connectProxyManager) abandonHTTP3Attempt(target *config.Target, t
 	}
 	state.h3InFlight--
 	if state.probing {
-		// Capacity prevented the half-open H3 probe from reaching the network.
-		// Invalidate this probe epoch and all of its H2-only observers without
-		// changing the existing network-failure backoff.
+		// Capacity rejection or parent cancellation supplied no evidence of
+		// a failed probe. Invalidate this epoch and its H2-only observers
+		// without changing the existing network-failure backoff.
 		state.probing = false
 		state.pending = false
 		state.h3InFlight = 0

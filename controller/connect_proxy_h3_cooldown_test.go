@@ -361,3 +361,82 @@ func TestHTTP3AcquirePrefersHealthyServingSlot(t *testing.T) {
 	releaseHealthy()
 	releaseDegraded()
 }
+
+func TestHTTP3CooldownCanceledProbeIgnoresSiblingH2Success(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	manager := newConnectProxyManager()
+	defer manager.close()
+	manager.now = func() time.Time { return now }
+	target := &config.Target{
+		Address:      "proxy.example:443",
+		ConnectProxy: &config.ConnectProxyConfig{Protocols: []string{config.ConnectProxyH3, config.ConnectProxyH2}},
+	}
+	key := http3ConnectKey(target)
+	started := make(chan struct{})
+	manager.dialers[config.ConnectProxyH3] = func(ctx context.Context, _ *config.Target, dst string) (net.Conn, error) {
+		switch dst {
+		case "first:443":
+			return nil, errors.New("initial QUIC failure")
+		case "probe:443":
+			if !http3ManagedProbeFromContext(ctx) {
+				return nil, errors.New("missing managed probe")
+			}
+			close(started)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		case "next:443":
+			return newHTTP3CooldownTestConnection(t), nil
+		default:
+			return nil, errors.New("sibling unexpectedly used H3")
+		}
+	}
+	manager.dialers[config.ConnectProxyH2] = func(_ context.Context, _ *config.Target, dst string) (net.Conn, error) {
+		if dst == "next:443" {
+			return nil, errors.New("H2 now unavailable")
+		}
+		return newHTTP3CooldownTestConnection(t), nil
+	}
+	dial := func(ctx context.Context, dst string) error {
+		conn, err := manager.dialForRule(ctx, "mixed", target, dst)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return err
+	}
+	if err := dial(t.Context(), "first:443"); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(http3FallbackCooldownBase)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- dial(ctx, "probe:443") }()
+	select {
+	case <-started:
+	case e := <-done:
+		t.Fatalf("probe ended early: %v", e)
+	case <-time.After(time.Second):
+		t.Fatal("probe never started")
+	}
+	if err := dial(t.Context(), "sibling:443"); err != nil {
+		t.Fatal(err)
+	}
+	cancel() // another Boost target won, so no QUIC failure was observed
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled probe: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled probe did not return")
+	}
+	manager.h3FallbackMu.Lock()
+	s := *manager.h3Fallback[key]
+	manager.h3FallbackMu.Unlock()
+	if s.failures != 1 || s.retryAt.After(now) || s.probing || s.pending || s.fallbackPending != 0 || s.h3InFlight != 0 {
+		t.Errorf("canceled probe altered cooldown: failures=%d remaining=%v state=%+v", s.failures, s.retryAt.Sub(now), s)
+	}
+	if err := dial(t.Context(), "next:443"); err != nil {
+		t.Fatalf("healthy H3 was not retried: %v", err)
+	}
+}

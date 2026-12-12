@@ -52,6 +52,8 @@ NAMES = sorted([
     "TestRouteHealthCancelledProbeIsNeutralAndReleasesClaim",
     "TestRouteHealthIgnoresOutOfOrderPreCircuitResults",
     "TestHTTP3RepeatedDegradationUsesH2CooldownAndHalfOpenRecovery",
+    "TestHTTP3CooldownCanceledProbeIgnoresSiblingH2Success",
+    "TestHTTP3CooldownHalfOpenSkipSuccessCommitsIfProbeFails",
     "TestHTTP3DegradationCooldownRequiresReachableHTTP2",
     "TestHTTP3DegradationEarlyTickPreservesPoolSelection",
     "TestHTTP3DegradationLossCounterRollbackResetsWindow",
@@ -163,7 +165,7 @@ class RoutingRegressionTests(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
 
     def test_fixed_selection_matches_only_the_pinned_tests(self):
-        self.assertEqual(len(NAMES), 57)
+        self.assertEqual(len(NAMES), 59)
         self.assertEqual(RUNNER.REQUIRED_TESTS, set(NAMES))
         for name in NAMES:
             self.assertIsNotNone(re.fullmatch(RUNNER.TEST_PATTERN, name))
