@@ -31,14 +31,14 @@
     {
       "id": "xnet",
       "module": "golang.org/x/net",
-      "version": "v0.62.0",
+      "version": "v0.64.0",
       "advisory": {
         "module": "golang.org/x/net",
-        "version": "v0.62.0"
+        "version": "v0.64.0"
       },
       "copied_source": {
-        "version": "v0.62.0",
-        "archive_sha256": "50e869800f4921e910eb6550369f937c7187d130a7f7f78a26ef9b589a7071a6"
+        "version": "v0.64.0",
+        "archive_sha256": "d6118fb0b4e314f520d73c7e3eed71f5442cdeeb49e6ef141b8826f95d5080d7"
       }
     }
   ]

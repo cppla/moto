@@ -102,9 +102,13 @@ class SecurityTests(unittest.TestCase):
         SECURITY.check_boundary(self.root, self.policy)
 
     def test_copied_source_version_hash_and_duplicate_constants_fail(self):
-        for text in (self.importer.replace("v0.62.0", "v0.59.0"),
-                     self.importer.replace("50e86980", "60e86980"),
-                     self.importer + "VERSION = 'v0.62.0'\n"):
+        copied = self.policy["dependencies"][2]["copied_source"]
+        digest = copied["archive_sha256"]
+        wrong_digest = ("1" if digest[0] == "0" else "0") + digest[1:]
+        for text in (self.importer.replace(copied["version"], "v0.59.0"),
+                     self.importer.replace(digest, wrong_digest),
+                     self.importer + f"VERSION = {copied['version']!r}\n"):
+            self.assertNotEqual(text, self.importer)
             (self.root / SECURITY.IMPORTER).write_text(text, encoding="utf-8")
             with self.assertRaises(ValueError):
                 SECURITY.check_boundary(self.root, self.policy)

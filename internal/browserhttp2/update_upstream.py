@@ -13,8 +13,8 @@ import subprocess
 import urllib.request
 import zipfile
 
-VERSION = "v0.62.0"
-ZIP_SHA256 = "50e869800f4921e910eb6550369f937c7187d130a7f7f78a26ef9b589a7071a6"
+VERSION = "v0.64.0"
+ZIP_SHA256 = "d6118fb0b4e314f520d73c7e3eed71f5442cdeeb49e6ef141b8826f95d5080d7"
 PREFIX = f"golang.org/x/net@{VERSION}/"
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGES = {
