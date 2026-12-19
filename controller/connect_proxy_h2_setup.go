@@ -4,16 +4,23 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 )
 
 type http2SetupWaiterContextKey struct{}
+
+// Waiting for a canceled dial to leave the pool is local capacity pressure.
+// The caller has not attempted a handshake and retains its own deadline.
+var errHTTP2SetupCleanupDeadline = errors.Join(errConnectProxyProtocolCapacity, context.DeadlineExceeded)
 
 // http2SetupWaiter tracks only this request's physical connection setup. A
 // transport-wide snapshot would also group CONNECT or stream-capacity waits
 // with an unrelated dial that happens to be in progress.
 type http2SetupWaiter struct {
-	mu   sync.Mutex
-	call *http2ConnectDialCall
+	deadline time.Time // original CONNECT deadline, immutable after publication
+	mu       sync.Mutex
+	call     *http2ConnectDialCall
+	cleanup  bool
 }
 
 func withHTTP2SetupWaiter(ctx context.Context, waiter *http2SetupWaiter) context.Context {
@@ -34,6 +41,17 @@ func (waiter *http2SetupWaiter) waitingOn(call *http2ConnectDialCall) {
 	}
 	waiter.mu.Lock()
 	waiter.call = call
+	waiter.cleanup = false
+	waiter.mu.Unlock()
+}
+
+func (waiter *http2SetupWaiter) waitingForCleanup() {
+	if waiter == nil {
+		return
+	}
+	waiter.mu.Lock()
+	waiter.call = nil
+	waiter.cleanup = true
 	waiter.mu.Unlock()
 }
 
@@ -49,27 +67,34 @@ func (waiter *http2SetupWaiter) finished(call *http2ConnectDialCall) {
 }
 
 func (waiter *http2SetupWaiter) failureGroup() *routeFailureGroup {
+	group, _ := waiter.setupFailure()
+	return group
+}
+
+// Read the cleanup state and the dial identity under one lock. A replacement
+// dial may start while a caller is observing its own deadline.
+func (waiter *http2SetupWaiter) setupFailure() (group *routeFailureGroup, cleanup bool) {
 	if waiter == nil {
-		return nil
+		return nil, false
 	}
 	waiter.mu.Lock()
 	defer waiter.mu.Unlock()
 	call := waiter.call
 	if call == nil {
-		return nil
+		return nil, waiter.cleanup
 	}
 	select {
 	case <-call.done:
 		// Closing done publishes the dial result. A successful setup must
 		// never deduplicate later, independent CONNECT response timeouts.
 		if call.err == nil {
-			return nil
+			return nil, false
 		}
 	default:
 		// The physical setup is still pending; its immutable group was
 		// allocated before any request could start waiting on this call.
 	}
-	return call.group
+	return call.group, false
 }
 
 // http2SetupCallerError keeps the caller's deadline/cancellation cause without
@@ -86,7 +111,11 @@ func http2SetupCallerError(waiter *http2SetupWaiter, previous, caller error) err
 	if errors.As(previous, &setup) && setup.group != nil {
 		return &http2SetupError{cause: caller, group: setup.group}
 	}
-	if group := waiter.failureGroup(); group != nil {
+	group, cleanup := waiter.setupFailure()
+	if cleanup {
+		return errHTTP2SetupCleanupDeadline
+	}
+	if group != nil {
 		return &http2SetupError{cause: caller, group: group}
 	}
 	return caller

@@ -248,7 +248,9 @@ type ClientConn struct {
 	// the reset stream against the connection's concurrency limit until we get
 	// a PING response. This limits the number of requests we'll try to send to a
 	// completely unresponsive connection.
-	pendingResets int
+	pendingResets          int
+	pendingRefund          int  // response bytes awaiting a connection credit refund
+	connectReserveDisabled bool // ordinary request seen or CONNECT reserve already used
 
 	// readBeforeStreamID is the smallest stream ID that has not been followed by
 	// a frame read from the peer. We use this to determine when a request may
@@ -1070,6 +1072,7 @@ func (cc *ClientConn) internalRoundTrip(req *http.Request, streamf func(*clientS
 		if bodyClosed != nil {
 			<-bodyClosed
 		}
+		cs.discardUnclaimedResponse()
 		return err
 	}
 
@@ -1087,6 +1090,7 @@ func (cc *ClientConn) internalRoundTrip(req *http.Request, streamf func(*clientS
 				return handleResponseHeaders()
 			default:
 				waitDone()
+				cs.discardUnclaimedResponse()
 				return nil, cs.abortErr
 			}
 		case <-ctx.Done():
@@ -1501,9 +1505,14 @@ var (
 // outgoing request bodies to read/write to/from.
 //
 // It returns max(1, min(peer's advertised max frame size,
-// Request.ContentLength+1, 512KB)).
+// Request.ContentLength+1, 32 KiB for streaming CONNECT or 512 KiB otherwise)).
 func (cs *clientStream) frameScratchBufferLen(maxFrameSize int) int {
-	const max = 512 << 10
+	// Each live streaming CONNECT holds this buffer even when idle.
+	// Moto writes at most 32 KiB per relay operation into the pipe.
+	max := int64(512 << 10)
+	if cs.streamingConnect {
+		max = 32 << 10
+	}
 	n := int64(maxFrameSize)
 	if n > max {
 		n = max
@@ -1767,6 +1776,9 @@ type resAndError struct {
 
 // requires cc.mu be held.
 func (cc *ClientConn) addStreamLocked(cs *clientStream) {
+	if !cs.streamingConnect {
+		cc.connectReserveDisabled = true
+	}
 	cs.flow.conn = &cc.flow
 	cs.inflow.init(cc.initialStreamRecvWindowSize)
 	cs.ID = cc.nextStreamID
@@ -2270,12 +2282,13 @@ func (b transportResponseBody) Read(p []byte) (n int, err error) {
 	n, err = b.cs.bufPipe.Read(p)
 	if cs.bytesRemain != -1 {
 		if int64(n) > cs.bytesRemain {
-			n = int(cs.bytesRemain)
 			if err == nil {
 				err = errors.New("net/http: server replied with more than declared Content-Length; truncated")
 				cs.abortStream(err)
 			}
 			cs.readErr = err
+			// The pipe consumed the whole read, including the truncated bytes.
+			cc.queueResponseRefund(n)
 			return int(cs.bytesRemain), err
 		}
 		cs.bytesRemain -= int64(n)
@@ -2291,10 +2304,10 @@ func (b transportResponseBody) Read(p []byte) (n int, err error) {
 	}
 
 	cc.mu.Lock()
-	connAdd := cc.inflow.add(n)
+	connAdd := cc.inflow.addForRead(n, cs.streamingConnect)
 	var streamAdd int32
 	if err == nil { // No need to refresh if the stream is over or failed.
-		streamAdd = cs.inflow.add(n)
+		streamAdd = cs.inflow.addForRead(n, cs.streamingConnect)
 	}
 	cc.mu.Unlock()
 
@@ -2321,7 +2334,7 @@ func (b transportResponseBody) Close() error {
 	cs.bufPipe.BreakWithError(errClosedResponseBody)
 	cs.abortStream(errClosedResponseBody)
 
-	unread := cs.bufPipe.Len()
+	unread := cs.bufPipe.takeUnread()
 	if unread > 0 {
 		cc.mu.Lock()
 		// Return connection-level flow control.
@@ -2437,10 +2450,21 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 			}
 		}
 
-		sendConn := cc.inflow.add(refund)
+		// A zero refund still checks pending credit after taking the
+		// DATA frame. Padding and resets use the ordinary refund policy.
+		batchCredit := cs.streamingConnect && refund == 0
+		sendConn := cc.inflow.addForRead(refund, batchCredit)
+		// Return normal credit first. If stalled streaming CONNECTs still
+		// occupy the entire Chrome window, allow one bounded increase.
+		if cc.inflow.avail == 0 && batchCredit && cc.t.ChromeProfile &&
+			!cc.connectReserveDisabled && cc.pendingRefund == 0 && !cc.closed {
+			const initial = initialWindowSize + chromeConnectionWindowIncrement
+			sendConn = cc.inflow.add((27 << 20) - initial)
+			cc.connectReserveDisabled = true
+		}
 		var sendStream int32
 		if !didReset {
-			sendStream = cs.inflow.add(refund)
+			sendStream = cs.inflow.addForRead(refund, batchCredit)
 		}
 		cc.mu.Unlock()
 

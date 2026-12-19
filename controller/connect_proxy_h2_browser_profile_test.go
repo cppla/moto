@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -152,5 +153,95 @@ func TestHTTP2BrowserProfileBidirectionalPayloadCrossesBothWindows(t *testing.T)
 	}
 	if upload.bytes != int64(len(payload)) || received != int64(len(payload)) || !bytes.Equal(digest.Sum(nil), want[:]) {
 		t.Fatalf("payload integrity failed: upload=%d download=%d expected=%d digest=%x", upload.bytes, received, len(payload), digest.Sum(nil))
+	}
+}
+
+// Saturate two 6 MiB receive windows on one connection. Their unread
+// data consumes most of the 15 MiB connection window. A third tunnel
+// must keep making progress without waiting for either stalled reader.
+func TestHTTP2ConnectCreditWithStalledReaders(t *testing.T) {
+	const block = 64 << 10
+	const window = 6 << 20
+	const length = window + 19*block + 31
+	full := make(chan string, 2)
+	var mu sync.Mutex
+	addresses := make(map[string]bool)
+	proxy := newHTTP2ConnectTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		addresses[r.RemoteAddr] = true
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		buf := make([]byte, block)
+		for i := 0; i < length; i += block {
+			for j := range buf {
+				buf[j] = byte(i/block) + byte(j) + r.Host[0]
+			}
+			if _, err := w.Write(buf[:min(block, length-i)]); err != nil {
+				return
+			}
+			if i+block == window && (r.Host[0] == 'a' || r.Host[0] == 'b') {
+				w.(http.Flusher).Flush()
+				full <- r.Host
+			}
+		}
+	})
+	manager := newHTTP2ConnectTestManager(proxy)
+	defer manager.closeIdle()
+	target := http2ConnectTestTarget(proxy, "", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	dial := func(name string) net.Conn {
+		t.Helper()
+		c, err := manager.dial(ctx, target, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		context.AfterFunc(ctx, func() { _ = c.Close() })
+		return c
+	}
+	read := func(c net.Conn, tag byte) {
+		t.Helper()
+		buf := make([]byte, block)
+		for i := 0; i < length; i += block {
+			part := buf[:min(block, length-i)]
+			if _, err := io.ReadFull(c, part); err != nil {
+				t.Fatalf("tunnel %c offset %d: %v", tag, i, err)
+			}
+			for j, b := range part {
+				if b != byte(i/block)+byte(j)+tag {
+					t.Fatalf("tunnel %c corrupt at %d", tag, i+j)
+				}
+			}
+		}
+		if n, err := c.Read(buf); n != 0 || err != io.EOF {
+			t.Fatalf("tunnel %c end: %d, %v", tag, n, err)
+		}
+	}
+	a := dial("a.example:443")
+	defer a.Close()
+	b := dial("b.example:443")
+	defer b.Close()
+	for range 2 {
+		select {
+		case <-full:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	c := dial("c.example:443")
+	defer c.Close()
+	read(c, 'c')
+	// Drop one slow reader with unread data. Finish the other and
+	// verify the same physical connection can still serve a new tunnel.
+	_ = a.Close()
+	read(b, 'b')
+	d := dial("d.example:443")
+	defer d.Close()
+	read(d, 'd')
+	mu.Lock()
+	defer mu.Unlock()
+	if len(addresses) != 1 {
+		t.Fatalf("expected one shared TLS connection, got %d", len(addresses))
 	}
 }

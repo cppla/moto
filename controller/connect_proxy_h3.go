@@ -61,6 +61,7 @@ type http3ConnectTransportSlot struct {
 	closeRequested atomic.Bool
 	physicalMu     sync.Mutex
 	physicalConns  map[*quic.Conn]struct{}
+	setupWaiters   map[*http3SetupWaiter]struct{} // guarded by manager.mu
 	active         int
 	limit          int
 
@@ -126,6 +127,53 @@ func (slot *http3ConnectTransportSlot) close() {
 // inherit this deadline, because it may remain active long after route
 // selection has completed.
 type http3SetupDeadlineContextKey struct{}
+
+type http3SetupRetryKey struct{}
+
+// The pinned transport inherits cancellation from its first request even
+// while other requests are waiting. The local transport detaches the dial
+// and cancels it only when the last waiter leaves or the transport closes.
+var errHTTP3RequestCanceled = fmt.Errorf("HTTP/3 request canceled: %w", context.Canceled)
+
+func http3DialAbandoned(ctx context.Context) bool {
+	return ctx.Err() != nil && context.Cause(ctx) != errHTTP3RequestCanceled
+}
+
+type http3SetupWaiter struct {
+	ctx                         context.Context
+	gotConnection, wroteHeaders *atomic.Bool
+}
+
+// Only an ordinary, still-pending CONNECT can trigger a second physical dial.
+// Pick the longest remaining budget so a second short waiter cannot starve
+// the others. Never switch slots or re-enter the pool behind a rule drain.
+func (manager *http3ConnectManager) replacementSetupContext(key http3ConnectTransportKey, slot *http3ConnectTransportSlot) context.Context {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	if manager.retired || slot.lifecycle != http3TransportServing || slot.closeRequested.Load() || !manager.containsSlotLocked(key, slot) {
+		return nil
+	}
+	now := time.Now()
+	var best context.Context
+	latest := now
+	for waiter := range slot.setupWaiters {
+		if waiter.ctx.Err() != nil || waiter.gotConnection.Load() || waiter.wroteHeaders.Load() {
+			continue
+		}
+		deadline, ok := waiter.ctx.Deadline()
+		if !ok {
+			best = waiter.ctx
+			break
+		}
+		if deadline.After(latest) {
+			best, latest = waiter.ctx, deadline
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	return withHTTP3SetupDeadline(context.Background(), best)
+}
 
 type http3SetupFlight struct {
 	sequence uint64
@@ -259,6 +307,13 @@ func newHTTP3ConnectTransportWithResolver(
 		},
 		DisableCompression:     true,
 		MaxResponseHeaderBytes: http3ConnectMaxResponseHeaders,
+	}
+	// Four paused streams can use 4 x 6 MiB. Keep the initial 15 MiB
+	// and reserve two additional stream windows for actual exhaustion.
+	// Keep the original ceiling with older versions of the fork.
+	if cfg, ok := any(transport.QUICConfig).(interface{ ReserveConnectionWindowIncrease() }); ok {
+		transport.QUICConfig.MaxConnectionReceiveWindow = 27 << 20
+		cfg.ReserveConnectionWindowIncrease()
 	}
 	// quic-go coalesces the first connection setup per proxy host. Its default
 	// dial inherits the first request's context, so canceling one Boost loser can
@@ -408,9 +463,20 @@ func instrumentHTTP3SetupFlights(
 		return
 	}
 	originalDial := transport.Dial
-	transport.Dial = func(ctx context.Context, address string, tlsConfig *tls.Config, quicConfig *quic.Config) (*quic.Conn, error) {
+	dialOnce := func(ctx context.Context, address string, tlsConfig *tls.Config, quicConfig *quic.Config) (*quic.Conn, error, bool) {
+		start := time.Now()
 		flight := tracker.begin()
 		connection, err := originalDial(ctx, address, tlsConfig, quicConfig)
+		expired := false
+		// The QUIC idle timer can fire alongside the setup deadline.
+		// Only an elapsed, caller-limited budget can allow a replacement.
+		var idle *quic.IdleTimeoutError
+		var handshake *quic.HandshakeTimeoutError
+		if connection == nil && (errors.Is(err, context.DeadlineExceeded) ||
+			errors.As(err, &idle) || errors.As(err, &handshake)) {
+			deadline, ok := http3SetupDeadlineFromContext(ctx)
+			expired = ok && deadline.Before(start.Add(http3ConnectMaxHandshakeTimeout)) && !time.Now().Before(deadline)
+		}
 		tracker.finish(flight, err)
 		if observeDial != nil {
 			observeDial(connection, err)
@@ -419,9 +485,31 @@ func instrumentHTTP3SetupFlights(
 			metricConnectProxyHandshake(rule, key.address, connectProxyAttemptOutcome(err))
 		}
 		if err == nil {
-			return connection, nil
+			return connection, nil, false
 		}
-		return connection, &http3SetupError{cause: err, group: flight.group}
+		return connection, &http3SetupError{cause: err, group: flight.group}, expired
+	}
+	transport.Dial = func(ctx context.Context, address string, tlsConfig *tls.Config, quicConfig *quic.Config) (*quic.Conn, error) {
+		connection, err, expired := dialOnce(ctx, address, tlsConfig, quicConfig)
+		// Stay inside quic-go's single shared Dial. No stream or CONNECT
+		// exists yet, even if the replacement fails immediately. An early
+		// network timeout or the physical handshake cap is final.
+		// Once quic-go cancels an abandoned dial, a new caller may
+		// already be waiting for it to leave the cache. That caller is
+		// registered on the slot but cannot join the canceled dial.
+		if !expired || http3DialAbandoned(ctx) {
+			return connection, err
+		}
+		replacement, _ := ctx.Value(http3SetupRetryKey{}).(func() context.Context)
+		if replacement == nil {
+			return connection, err
+		}
+		next := replacement()
+		if next == nil || http3DialAbandoned(ctx) {
+			return connection, err
+		}
+		connection, err, _ = dialOnce(next, address, tlsConfig, quicConfig)
+		return connection, err
 	}
 }
 
@@ -745,12 +833,25 @@ func (manager *http3ConnectManager) dialWithCandidateRetrySource(
 	if err != nil {
 		return nil, err
 	}
+	managedProbe := http3ManagedProbeFromContext(ctx)
+	var gotConnection, wroteHeaders atomic.Bool
+	waiter := &http3SetupWaiter{ctx: ctx, gotConnection: &gotConnection, wroteHeaders: &wroteHeaders}
 	manager.mu.Lock()
 	candidateAttempt := transportSlot.lifecycle == http3TransportWarming
 	selectedLifecycle := transportSlot.lifecycle
 	selectedHealth := transportSlot.health
+	// A managed probe and an ordinary H3-only request may share a
+	// serving slot. Only ordinary waiters are eligible to fund a new
+	// dial, regardless of which caller actually started the first one.
+	sharedSetup := !manager.retired && selectedLifecycle == http3TransportServing && retrySource == nil && !http3RuleProbationFromContext(ctx)
+	ordinarySetup := sharedSetup && !managedProbe
+	if ordinarySetup {
+		if transportSlot.setupWaiters == nil {
+			transportSlot.setupWaiters = make(map[*http3SetupWaiter]struct{})
+		}
+		transportSlot.setupWaiters[waiter] = struct{}{}
+	}
 	manager.mu.Unlock()
-	managedProbe := http3ManagedProbeFromContext(ctx)
 	if managedProbe && selectedLifecycle == http3TransportServing && selectedHealth == http3TransportDegraded {
 		releaseTransport()
 		return nil, fmt.Errorf("%w: no healthy HTTP/3 recovery candidate is ready", errConnectProxyProtocolCoolingDown)
@@ -758,9 +859,13 @@ func (manager *http3ConnectManager) dialWithCandidateRetrySource(
 
 	requestReader, requestWriter := io.Pipe()
 	streamBase := withHTTP3SetupDeadline(context.Background(), ctx)
-	streamCtx, cancelStream := context.WithCancel(streamBase)
-	var gotConnection atomic.Bool
-	var wroteHeaders atomic.Bool
+	if sharedSetup {
+		streamBase = context.WithValue(streamBase, http3SetupRetryKey{}, func() context.Context {
+			return manager.replacementSetupContext(key, transportSlot)
+		})
+	}
+	streamCtx, cancelRequest := context.WithCancelCause(streamBase)
+	cancelStream := func() { cancelRequest(errHTTP3RequestCanceled) }
 	streamCtx = httptrace.WithClientTrace(streamCtx, &httptrace.ClientTrace{
 		GotConn: func(httptrace.GotConnInfo) {
 			gotConnection.Store(true)
@@ -769,19 +874,11 @@ func (manager *http3ConnectManager) dialWithCandidateRetrySource(
 			wroteHeaders.Store(true)
 		},
 	})
-	setupDone := make(chan struct{})
-	watcherDone := make(chan struct{})
-	go func() {
-		defer close(watcherDone)
-		select {
-		case <-ctx.Done():
-			cancelStream()
-		case <-setupDone:
-		}
-	}()
-	finishSetup := func() {
-		close(setupDone)
-		<-watcherDone
+	// Stop forwarding cancellation as soon as the tunnel is established.
+	// There is no need to keep a watcher goroutine per pending CONNECT.
+	stopSetup := context.AfterFunc(ctx, cancelStream)
+	if ctx.Err() != nil {
+		cancelStream()
 	}
 	request := &http.Request{
 		Method:        http.MethodConnect,
@@ -800,15 +897,33 @@ func (manager *http3ConnectManager) dialWithCandidateRetrySource(
 
 	setupFlightSnapshot := transportSlot.setupFlights.snapshot()
 	response, err := transport.RoundTrip(request)
-	finishSetup()
+	if !stopSetup() {
+		// The callback may still be scheduled. Complete cancellation here
+		// before inspecting the stream's state. CancelFunc is idempotent.
+		cancelStream()
+	}
+	if ordinarySetup {
+		manager.mu.Lock()
+		delete(transportSlot.setupWaiters, waiter)
+		manager.mu.Unlock()
+	}
 	if err != nil {
 		setupErr := err
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		callerErr := ctx.Err()
+		if callerErr == nil && sharedSetup && !gotConnection.Load() {
+			// The physical dial and this caller have independent timers.
+			// A replacement dial can fail after our deadline but before
+			// our timer runs. Only live waiters own that failure.
+			if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+				callerErr = context.DeadlineExceeded
+			}
+		}
+		if callerErr != nil {
 			// streamCtx is detached after setup so a successful tunnel survives
-			// its decision context. During setup the watcher cancels streamCtx;
+			// its decision context. During setup the callback cancels streamCtx;
 			// restore the parent's cause so deadlines are not mislabeled as a
 			// harmless Boost-loser cancellation.
-			setupErr = ctxErr
+			setupErr = callerErr
 		}
 		if !gotConnection.Load() && http3SetupFailureGroup(setupErr) == nil {
 			if group := transportSlot.setupFlights.failureGroupAfter(setupFlightSnapshot); group != nil {
@@ -824,7 +939,7 @@ func (manager *http3ConnectManager) dialWithCandidateRetrySource(
 		if candidateAttempt && ctx.Err() == nil {
 			candidateRetrySource, candidateFailed = manager.markHTTP3CandidateFailed(key, transportSlot, setupErr)
 		}
-		if ctx.Err() == nil && streamCtx.Err() == nil {
+		if callerErr == nil && ctx.Err() == nil && streamCtx.Err() == nil {
 			manager.drainHTTP3ErroredTransport(key, transportSlot)
 		}
 		releaseTransport()

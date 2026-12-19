@@ -145,11 +145,14 @@ async def receive_payload(
 ) -> None:
     remaining = size
     while remaining:
-        length = min(remaining, chunk_size)
-        chunk = await reader.readexactly(length)
-        if chunk != PAYLOAD[:length]:
+        # Verify each available fragment. A stalled peer may never send the
+        # rest of a large chunk, and a trailing status byte belongs to the caller.
+        chunk = await reader.read(min(remaining, chunk_size))
+        if not chunk:
+            raise asyncio.IncompleteReadError(b"", remaining)
+        if not PAYLOAD.startswith(chunk):
             raise RuntimeError(f"payload verification failed with {remaining} bytes left")
-        remaining -= length
+        remaining -= len(chunk)
 
 
 async def gather_or_cancel(*coroutines: object) -> None:
@@ -168,9 +171,11 @@ class BulkFixture:
         self.host = host
         self.port = port
         self.server: Optional[asyncio.AbstractServer] = None
-        self.handlers: set[asyncio.Task] = set()
+        self.handlers: Dict[asyncio.Task, asyncio.StreamWriter] = {}
+        self.closing = False
 
     async def start(self) -> None:
+        self.closing = False
         self.server = await asyncio.start_server(self.handle, self.host, self.port)
         sockname = self.server.sockets[0].getsockname()
         self.host = str(sockname[0])
@@ -179,9 +184,13 @@ class BulkFixture:
     async def handle(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        # A connection accepted just before close() can start its task later.
+        if self.closing:
+            writer.transport.abort()
+            return
         task = asyncio.current_task()
         if task is not None:
-            self.handlers.add(task)
+            self.handlers[task] = writer
         try:
             raw_header = await reader.readexactly(HEADER.size)
             magic, upload_bytes, download_bytes = HEADER.unpack(raw_header)
@@ -216,17 +225,24 @@ class BulkFixture:
                 await writer.wait_closed()
             except (ConnectionError, OSError):
                 pass
-            if task is not None:
-                self.handlers.discard(task)
+            finally:
+                if task is not None:
+                    self.handlers.pop(task, None)
 
     async def close(self) -> None:
+        self.closing = True
         if self.server is not None:
             self.server.close()
+        # Server.wait_closed() can wait for the very clients we need to stop.
+        # Discard queued fixture bytes if a peer has stopped reading.
+        handlers = list(self.handlers.items())
+        for task, writer in handlers:
+            writer.transport.abort()
+            task.cancel()
+        if handlers:
+            await asyncio.gather(*(task for task, _ in handlers), return_exceptions=True)
+        if self.server is not None:
             await self.server.wait_closed()
-        if self.handlers:
-            for task in list(self.handlers):
-                task.cancel()
-            await asyncio.gather(*list(self.handlers), return_exceptions=True)
 
 
 async def transfer_once(
@@ -239,6 +255,7 @@ async def transfer_once(
 ) -> TransferResult:
     started = time.monotonic()
     writer: Optional[asyncio.StreamWriter] = None
+    completed = False
 
     async def transfer() -> Tuple[float, float]:
         nonlocal writer
@@ -264,6 +281,7 @@ async def transfer_once(
 
     try:
         connect_ms, total_ms = await asyncio.wait_for(transfer(), timeout=timeout)
+        completed = True
         return TransferResult(
             ok=True,
             error=None,
@@ -283,7 +301,12 @@ async def transfer_once(
         )
     finally:
         if writer is not None:
-            writer.close()
+            if completed:
+                writer.close()
+            else:
+                # A graceful close would flush queued payload outside the
+                # transfer timeout, even when the peer no longer reads.
+                writer.transport.abort()
             try:
                 await writer.wait_closed()
             except (ConnectionError, OSError):

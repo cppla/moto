@@ -597,7 +597,7 @@ func TestSOCKS5DoesNotAcknowledgeRejectedHTTP2Connect(t *testing.T) {
 	}
 }
 
-func newHTTP2ConnectTestServer(t *testing.T, handler http.HandlerFunc) *httptest.Server {
+func newHTTP2ConnectTestServer(t testing.TB, handler http.HandlerFunc) *httptest.Server {
 	t.Helper()
 	server := httptest.NewUnstartedServer(handler)
 	server.EnableHTTP2 = true

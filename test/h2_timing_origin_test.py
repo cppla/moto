@@ -144,7 +144,7 @@ class TLSOriginTests(unittest.TestCase):
                 conn.sendall(payload)
                 self.assertEqual(self.receive(conn, len(payload)), payload)
                 conn.settimeout(0.15)
-                with self.assertRaises(TimeoutError):
+                with self.assertRaises((TimeoutError, socket.timeout)):
                     conn.recv(1)
                 conn.settimeout(2)
                 conn.sendall(b"after idle")

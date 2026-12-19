@@ -135,7 +135,7 @@ func startHTTP3HRRServer(t *testing.T, curve tls.CurveID, handler http.Handler) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	captured := &chromeWirePackets{PacketConn: packet}
+	captured := newChromeWirePackets(packet)
 	server := &http3.Server{
 		TLSConfig: &tls.Config{
 			Certificates:     []tls.Certificate{certificate},

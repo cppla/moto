@@ -23,7 +23,8 @@ type ReloadResult struct {
 }
 
 type ruleBinding struct {
-	rule *config.Rule
+	rule     *config.Rule
+	listener *listenerState
 }
 
 // routingGeneration is immutable after publication except for its lease gate.
@@ -97,6 +98,7 @@ func newRoutingGeneration(
 		runtime:     newRoutingRuntimeWithDialResources(sharedPrewarmDialSem, sharedTrafficDials),
 		done:        make(chan struct{}),
 	}
+	generation.runtime.routes.ruleIDs = make(map[*config.Rule]string, len(clone))
 	for index, rule := range clone {
 		key := listenerKeys[index]
 		if key == "" {
@@ -107,6 +109,7 @@ func newRoutingGeneration(
 			generation.retire()
 			return nil, fmt.Errorf("rules[%d]: duplicate listener key %q", index, key)
 		}
+		generation.runtime.routes.ruleIDs[rule] = boostRuleKey(rule)
 		generation.bindings[key] = &ruleBinding{rule: rule}
 	}
 	processMetrics.registerRules(clone)

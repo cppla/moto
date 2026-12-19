@@ -37,9 +37,39 @@ For a streaming CONNECT with no response headers, a graceful GOAWAY whose
 last stream ID excludes the request reports `ErrUnprocessedConnect`. Moto
 can then retry setup once with a fresh pipe within the original deadline.
 
+Streaming CONNECT requests cap the outgoing body scratch buffer at 32 KiB,
+matching Moto's maximum write into the request pipe. The peer's smaller
+frame limit still applies. Other requests retain the 512 KiB upper bound.
+This leaves the request frame limit and request flush behavior unchanged.
+
+Streaming CONNECT response reads can return flow-control credit in groups
+of 256 KiB while at least 1 MiB remains in that window. This applies independently
+to stream and connection windows. Processing a DATA frame also rechecks
+pending credit if the window shrinks, even when no padding is present.
+Ordinary requests, padding and reset refunds use the upstream policy.
+The initial SETTINGS and WINDOW_UPDATE stay unchanged.
+
+On a Chrome-profile connection used only for streaming CONNECTs so far,
+multiple paused readers can consume all 15 MiB of connection credit.
+If normal read credit has been returned and no discard refund is pending,
+the first exhaustion can raise the connection limit once to 27 MiB. Four
+paused 6 MiB stream windows then leave 3 MiB for other streams. The stream
+limits stay unchanged. This credit limit applies per physical connection.
+Process memory also depends on other buffers and the connection count.
+Five paused readers can still exhaust the window. An
+ordinary request permanently disables any unused reserve.
+
+When cancellation wins before RoundTrip hands off a response, the client
+stops buffering DATA and refunds unread connection credit asynchronously.
+Cancellations share a queued writer per connection when waiting for the
+write lock. Repeated closes refund unread bytes at most once. The helpers
+in response_credit.go and the regression tests are local files.
+
 On a 2xx CONNECT response, the client ignores `Content-Length` before setting
 the stream read limit (RFC 9110 section 9.3.6). Tunnel data runs until stream
-closure. Other responses retain upstream length validation.
+closure. Other responses retain upstream length validation. If a read
+exceeds the declared length, the client reports the truncation and queues
+a connection refund for all bytes removed from the buffer by that read.
 
 The Chrome profile advertises a 256 KiB maximum header list. Moto separately
 retains its smaller CONNECT response acceptance limit; that application policy

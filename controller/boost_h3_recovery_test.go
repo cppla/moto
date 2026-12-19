@@ -125,6 +125,7 @@ func TestBoostDegradedHTTP3RecoveryCancellationReleasesOwnership(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled recovery=%v", err)
 	}
+	runtime.boost.candidates.Wait()
 	state := runtime.routes.snapshot(rule, target.Address, now)
 	if state.HalfOpen || state.ConsecutiveFailures != routeFailureThreshold {
 		t.Fatalf("cancellation mutated circuit failures or retained half-open: %+v", state)

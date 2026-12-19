@@ -20,6 +20,7 @@ const (
 	boostRevalidateAfter = boostWinnerTTL / 2
 	boostRevalidateLimit = 2 * time.Second
 	boostWinnerCacheMax  = 256
+	boostRaceWidth       = 2
 )
 
 var errBoostMaintenanceSaturated = errors.New("boost maintenance dial capacity saturated")
@@ -61,6 +62,29 @@ type dialResult struct {
 	attempt routeAttempt
 	err     error
 	delayed bool
+}
+
+// deliverBoostResult transfers connection ownership only to a live receiver.
+// The channel must be unbuffered. Once a race returns its deferred cancel
+// releases all senders, including a dialer that succeeds after cancellation.
+// No separate drainer needs to wait for a slow dial or Close.
+func deliverBoostResult(ctx context.Context, results chan<- dialResult, result dialResult) {
+	if result.err != nil && result.conn != nil {
+		// Notify the receiver before closing. A socket can take time to
+		// close and must not delay admission of the next fallback.
+		defer result.conn.Close()
+		result.conn = nil
+	}
+	if ctx.Err() == nil {
+		select {
+		case results <- result:
+			return
+		case <-ctx.Done():
+		}
+	}
+	if result.conn != nil {
+		_ = result.conn.Close()
+	}
 }
 
 type boostDialFunc func(context.Context, string) (net.Conn, error)
@@ -452,9 +476,7 @@ func (runtime *routingRuntime) raceCachedBoostTargetWithDial(
 
 	raceCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	timerCtx, cancelTimer := context.WithCancel(ctx)
-	defer cancelTimer()
-	results := make(chan dialResult, len(rule.Targets))
+	results := make(chan dialResult)
 	attempted := map[string]struct{}{cachedAddr: {}}
 	cachedTarget := targetByAddress(rule, cachedAddr)
 	var cachedProtocolProbe routeProtocolProbeLease
@@ -502,16 +524,19 @@ func (runtime *routingRuntime) raceCachedBoostTargetWithDial(
 			if controlledHedgeSignal {
 				return
 			}
+			// A fast winner can finish before this goroutine is scheduled.
+			// Share the race lifetime and anchor the delay at dial admission.
+			fireAt := time.Now().Add(hedgeDelay)
 			go func() {
-				timer := time.NewTimer(hedgeDelay)
+				if raceCtx.Err() != nil {
+					return
+				}
+				timer := time.NewTimer(time.Until(fireAt))
 				defer timer.Stop()
 				select {
 				case fired := <-timer.C:
-					select {
-					case internalHedgeSignal <- fired:
-					case <-timerCtx.Done():
-					}
-				case <-timerCtx.Done():
+					internalHedgeSignal <- fired // single sender, one buffered slot
+				case <-raceCtx.Done():
 				}
 			}()
 		})
@@ -532,7 +557,9 @@ func (runtime *routingRuntime) raceCachedBoostTargetWithDial(
 		exploration routeExplorationLease,
 	) {
 		active++
+		runtime.boost.candidates.Add(1)
 		go func() {
+			defer runtime.boost.candidates.Done()
 			dialCtx := withRouteProtocolProbeLease(raceCtx, probe)
 			options := boostRouteDialOptions{tryOnly: tryOnly}
 			if primary {
@@ -544,21 +571,19 @@ func (runtime *routingRuntime) raceCachedBoostTargetWithDial(
 			if err == nil && connection == nil {
 				err = errors.New("cached boost dial returned a nil connection")
 			}
-			if err != nil && connection != nil {
-				_ = connection.Close()
-				connection = nil
-			}
 			if err == nil && prepare != nil {
 				if prepareErr := prepare(raceCtx, connection, addr); prepareErr != nil {
 					routeReportFailure(attempt, prepareErr, time.Now())
-					_ = connection.Close()
-					connection = nil
 					err = prepareErr
 				}
 			}
 			runtime.routes.releaseProtocolProbe(rule, targetByAddress(rule, addr), probe)
 			runtime.routes.releaseExploration(exploration)
-			results <- dialResult{conn: connection, addr: addr, attempt: attempt, err: err, delayed: delayed}
+			// A rejected hedge is still observable when the primary has won.
+			if delayed && addr != cachedAddr && errors.Is(err, errDialBulkheadSaturated) {
+				metricBoostHedgeEvent(rule.Name, boostHedgeSkippedCapacity)
+			}
+			deliverBoostResult(raceCtx, results, dialResult{conn: connection, addr: addr, attempt: attempt, err: err, delayed: delayed})
 		}()
 	}
 
@@ -622,47 +647,25 @@ func (runtime *routingRuntime) raceCachedBoostTargetWithDial(
 		return launched
 	}
 
-	observeDelayedResult := func(result dialResult) {
-		if !result.delayed || result.addr == cachedAddr {
-			return
-		}
-		if errors.Is(result.err, errDialBulkheadSaturated) {
-			metricBoostHedgeEvent(rule.Name, boostHedgeSkippedCapacity)
-		}
-	}
-
-	drainLate := func(remaining int) {
-		for i := 0; i < remaining; i++ {
-			result := <-results
-			observeDelayedResult(result)
-			if result.conn != nil {
-				_ = result.conn.Close()
-			}
-		}
-	}
-
 	launch(cachedAddr, true, false, false, cachedProtocolProbe, routeExplorationLease{})
 	for active > 0 {
 		select {
 		case result := <-results:
 			active--
 			if result.err == nil && result.conn != nil {
-				observeDelayedResult(result)
+				if err := ctx.Err(); err != nil {
+					runtime.boost.candidates.Go(func() { _ = result.conn.Close() })
+					return outcome, err
+				}
 				if hedgeScheduled.Load() && result.addr == cachedAddr && !hedgingEnabled {
 					metricBoostHedgeEvent(rule.Name, boostHedgeAvoided)
 				}
 				if result.delayed && result.addr != cachedAddr {
 					metricBoostHedgeEvent(rule.Name, boostHedgeWon)
 				}
-				cancel()
-				drainLate(active)
 				outcome.winner = result
 				return outcome, nil
 			}
-			if result.conn != nil {
-				_ = result.conn.Close()
-			}
-			observeDelayedResult(result)
 
 			isCached := result.addr == cachedAddr
 			if errors.Is(result.err, ErrActiveHealthUnhealthy) || errors.Is(result.err, ErrCircuitOpen) {
@@ -684,7 +687,7 @@ func (runtime *routingRuntime) raceCachedBoostTargetWithDial(
 					hedgeReady = nil
 				}
 				if hedgingEnabled && !globalCapacityLimited {
-					launchAlternatives(2-active, delayedHedge, delayedHedge || capacityFallbackTryOnly)
+					launchAlternatives(boostRaceWidth-active, delayedHedge, delayedHedge || capacityFallbackTryOnly)
 				}
 				continue
 			}
@@ -701,7 +704,7 @@ func (runtime *routingRuntime) raceCachedBoostTargetWithDial(
 					}
 					if primaryFailed {
 						delayedHedge = false
-						launchAlternatives(2-active, false, capacityFallbackTryOnly)
+						launchAlternatives(boostRaceWidth-active, false, capacityFallbackTryOnly)
 					}
 					continue
 				}
@@ -720,7 +723,7 @@ func (runtime *routingRuntime) raceCachedBoostTargetWithDial(
 					delayedHedge = false
 					hedgingEnabled = true
 					hedgeReady = nil
-					launchAlternatives(2-active, false, true)
+					launchAlternatives(boostRaceWidth-active, false, true)
 					continue
 				}
 				// Global (or unknown) saturation means another target cannot make
@@ -749,7 +752,7 @@ func (runtime *routingRuntime) raceCachedBoostTargetWithDial(
 				hedgeReady = nil
 			}
 			if hedgingEnabled && !globalCapacityLimited {
-				launchAlternatives(2-active, delayedHedge, delayedHedge || capacityFallbackTryOnly)
+				launchAlternatives(boostRaceWidth-active, delayedHedge, delayedHedge || capacityFallbackTryOnly)
 			}
 		case <-hedgeReady:
 			hedgeReady = nil
@@ -758,12 +761,10 @@ func (runtime *routingRuntime) raceCachedBoostTargetWithDial(
 			}
 			hedgingEnabled = true
 			delayedHedge = true
-			if launchAlternatives(2-active, true, true) == 0 {
+			if launchAlternatives(boostRaceWidth-active, true, true) == 0 {
 				metricBoostHedgeEvent(rule.Name, boostHedgeNoCandidate)
 			}
 		case <-ctx.Done():
-			cancel()
-			drainLate(active)
 			return outcome, ctx.Err()
 		}
 	}
@@ -842,6 +843,28 @@ func (runtime *routingRuntime) raceBoostTargetsPreparedWithAdmissionAndRecovery(
 	acquire boostDialAcquireFunc,
 	recovery routeRecoveryLease,
 ) (dialResult, error) {
+	return runtime.raceBoostTargetsTracked(ctx, rule, dial, prepare, acquire, recovery, &runtime.boost.candidates)
+}
+
+func (runtime *routingRuntime) raceBoostTargetsTracked(
+	ctx context.Context,
+	rule *config.Rule,
+	dial boostDialFunc,
+	prepare boostPrepareFunc,
+	acquire boostDialAcquireFunc,
+	recovery routeRecoveryLease,
+	workers *sync.WaitGroup,
+) (dialResult, error) {
+	// The owner can return before a canceled dial finishes. Transfer the
+	// claim to that worker when it starts, including during admission.
+	releaseRecovery := recovery.token != 0
+	if releaseRecovery {
+		defer func() {
+			if releaseRecovery {
+				runtime.releaseBoostRecoveryProbe(rule, recovery)
+			}
+		}()
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -859,7 +882,7 @@ func (runtime *routingRuntime) raceBoostTargetsPreparedWithAdmissionAndRecovery(
 	}
 	raceCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	results := make(chan dialResult, len(rule.Targets))
+	results := make(chan dialResult)
 	attempted := make(map[string]struct{}, len(rule.Targets))
 	targetAttemptLimit := connectProxyTargetAttemptLimit(rule)
 	actualAttempts := 0
@@ -870,10 +893,10 @@ func (runtime *routingRuntime) raceBoostTargetsPreparedWithAdmissionAndRecovery(
 	foregroundFallbackTryOnly := false
 	var foregroundCapacityErr error
 	launchAvailable := func(tryOnly bool) bool {
-		if actualAttempts >= targetAttemptLimit {
+		if maintenanceCapacityLimited || foregroundGlobalCapacityLimited || actualAttempts >= targetAttemptLimit {
 			return false
 		}
-		capacity := 2 - active
+		capacity := boostRaceWidth - active
 		if capacity <= 0 {
 			return false
 		}
@@ -929,14 +952,37 @@ func (runtime *routingRuntime) raceBoostTargetsPreparedWithAdmissionAndRecovery(
 				actualAttempts++
 				active++
 				launched++
+				if candidate.recoveryProbe {
+					releaseRecovery = false
+				}
+				workers.Add(1)
 				go func() {
+					defer workers.Done()
 					finish := func(result dialResult) {
+						if candidate.recoveryProbe {
+							runtime.routes.releaseRecoveryProbe(recovery)
+						}
 						runtime.routes.releaseProtocolProbe(rule, target, candidate.protocolProbe)
 						runtime.routes.releaseExploration(candidate.explorationLease)
-						results <- result
+						deliverBoostResult(raceCtx, results, result)
 					}
 					dialCtx := withRouteProtocolProbeLease(raceCtx, candidate.protocolProbe)
-					releaseDial, acquireErr := acquire(dialCtx, rule, addr, tryOnly)
+					// An exclusive recovery probe can otherwise exhaust the decision
+					// while queued behind another rule's dials to the same target.
+					admissionCtx := dialCtx
+					var probeDeadline time.Time
+					if candidate.recoveryProbe {
+						if deadline, ok := boostRecoveryDeadline(dialCtx, rule, time.Now()); ok {
+							probeDeadline = deadline
+							admissionCtx = context.WithValue(dialCtx, dialWaitDeadlineKey{}, dialWaitReserve{
+								at: deadline,
+								fallback: func() string {
+									return runtime.boostRecoveryFallback(rule, addr, time.Now())
+								},
+							})
+						}
+					}
+					releaseDial, acquireErr := acquire(admissionCtx, rule, addr, tryOnly)
 					if acquireErr != nil {
 						finish(dialResult{addr: addr, err: acquireErr})
 						return
@@ -968,7 +1014,13 @@ func (runtime *routingRuntime) raceBoostTargetsPreparedWithAdmissionAndRecovery(
 					conn, err := func() (net.Conn, error) {
 						defer releaseDial()
 						if candidate.recoveryProbe {
-							if deadline, ok := runtime.boostRecoveryDeadline(dialCtx, rule, addr, started); ok {
+							if deadline, ok := boostRecoveryDeadline(dialCtx, rule, started); ok && runtime.boostRecoveryFallback(rule, addr, started) != "" {
+								// Normally admission and setup share one deadline. If a
+								// grant raced expiry or no fallback was available then,
+								// share only the remaining time with the fallback.
+								if probeDeadline.After(started) && probeDeadline.Before(deadline) {
+									deadline = probeDeadline
+								}
 								probeCtx, cancelProbe := context.WithDeadline(dialCtx, deadline)
 								defer cancelProbe()
 								return dial(probeCtx, addr)
@@ -981,8 +1033,6 @@ func (runtime *routingRuntime) raceBoostTargetsPreparedWithAdmissionAndRecovery(
 					}
 					if err == nil && prepare != nil {
 						if prepareErr := prepare(raceCtx, conn, addr); prepareErr != nil {
-							_ = conn.Close()
-							conn = nil
 							err = prepareErr
 						}
 					}
@@ -1004,15 +1054,6 @@ func (runtime *routingRuntime) raceBoostTargetsPreparedWithAdmissionAndRecovery(
 		}
 		return launched > 0
 	}
-	drainLate := func(remaining int) {
-		for i := 0; i < remaining; i++ {
-			result := <-results
-			if result.conn != nil {
-				_ = result.conn.Close()
-			}
-		}
-	}
-
 	var dialErrors []error
 	launchAvailable(false)
 	for active > 0 {
@@ -1020,24 +1061,11 @@ func (runtime *routingRuntime) raceBoostTargetsPreparedWithAdmissionAndRecovery(
 		case result := <-results:
 			active--
 			if result.err == nil && result.conn != nil {
-				cancel()
-				for active > 0 {
-					select {
-					case loser := <-results:
-						active--
-						if loser.conn != nil {
-							_ = loser.conn.Close()
-						}
-					case <-ctx.Done():
-						_ = result.conn.Close()
-						drainLate(active)
-						return dialResult{}, ctx.Err()
-					}
+				if err := ctx.Err(); err != nil {
+					workers.Go(func() { _ = result.conn.Close() })
+					return dialResult{}, err
 				}
 				return result, nil
-			}
-			if result.conn != nil {
-				_ = result.conn.Close()
 			}
 			if errors.Is(result.err, ErrActiveHealthUnhealthy) || errors.Is(result.err, ErrCircuitOpen) {
 				// The post-admission health recheck prevented any network attempt.
@@ -1050,15 +1078,17 @@ func (runtime *routingRuntime) raceBoostTargetsPreparedWithAdmissionAndRecovery(
 				if actualAttempts > 0 {
 					actualAttempts--
 				}
-				if !maintenanceCapacityLimited && !foregroundGlobalCapacityLimited {
-					launchAvailable(foregroundFallbackTryOnly)
-				}
+				launchAvailable(foregroundFallbackTryOnly)
 				continue
 			}
 			// Local overload is not evidence that another route is healthier. Stop
 			// launching new candidates, but let an independent candidate that is
 			// already in flight finish instead of canceling a likely success.
 			if isDialBulkheadError(result.err) {
+				if foregroundGlobalCapacityLimited {
+					// A late per-target rejection cannot downgrade the global decision.
+					continue
+				}
 				foregroundCapacityErr = result.err
 				if isDialTargetBulkheadSaturation(result.err) {
 					// Admission failed before the network dial. Preserve this address
@@ -1082,12 +1112,8 @@ func (runtime *routingRuntime) raceBoostTargetsPreparedWithAdmissionAndRecovery(
 			if result.err != nil && !errors.Is(result.err, context.Canceled) {
 				dialErrors = append(dialErrors, fmt.Errorf("%s: %w", result.addr, result.err))
 			}
-			if !maintenanceCapacityLimited && !foregroundGlobalCapacityLimited {
-				launchAvailable(foregroundFallbackTryOnly)
-			}
+			launchAvailable(foregroundFallbackTryOnly)
 		case <-ctx.Done():
-			cancel()
-			drainLate(active)
 			return dialResult{}, ctx.Err()
 		}
 	}
@@ -1128,7 +1154,7 @@ func (runtime *routingRuntime) startLazyRevalidate(parent context.Context, rule 
 	if err := runtime.ctx.Err(); err != nil {
 		return
 	}
-	key := boostRuleKey(rule)
+	key := runtime.routes.ruleID(rule)
 	job := &boostRevalidation{done: make(chan struct{})}
 	if _, loaded := runtime.boost.revalidating.LoadOrStore(key, job); loaded {
 		return
@@ -1164,18 +1190,18 @@ func (runtime *routingRuntime) lazyRevalidateWithDial(parent context.Context, ru
 			return writeActiveHealthProxyProtocolContext(prepareCtx, connection, rule.ProxyProtocol.Send)
 		}
 	}
-	winner, err := runtime.raceBoostTargetsPreparedWithAdmission(
-		ctx,
-		rule,
-		dial,
-		prepare,
-		runtime.acquireBoostMaintenanceDial,
+	// The background refresh must stay registered until its own workers
+	// finish. It may not publish early, or wait for unrelated foreground dials.
+	var workers sync.WaitGroup
+	winner, err := runtime.raceBoostTargetsTracked(
+		ctx, rule, dial, prepare, runtime.acquireBoostMaintenanceDial, routeRecoveryLease{}, &workers,
 	)
+	workers.Wait()
 	if err != nil {
 		return
 	}
 	defer winner.conn.Close()
-	if runtime.publishBoostWinnerDecision(decision, winner.addr).generation == 0 {
+	if ctx.Err() != nil || runtime.publishBoostWinnerDecision(decision, winner.addr).generation == 0 {
 		return
 	}
 	utils.Logger.Debug("懒惰刷新winner",
@@ -1188,7 +1214,7 @@ func (runtime *routingRuntime) waitBoostRevalidations(rules []*config.Rule) {
 		if rule == nil {
 			continue
 		}
-		if value, ok := runtime.boost.revalidating.Load(boostRuleKey(rule)); ok {
+		if value, ok := runtime.boost.revalidating.Load(runtime.routes.ruleID(rule)); ok {
 			if job, ok := value.(*boostRevalidation); ok {
 				<-job.done
 			}
@@ -1204,23 +1230,29 @@ func boostDecisionTimeout(rule *config.Rule) time.Duration {
 }
 
 // A half-open target probes its protocols serially, without a parallel hedge.
-// Reserve the last quarter of the remaining CONNECT budget for one ordinary
-// fallback. A sole viable target still gets the full decision deadline.
-func (runtime *routingRuntime) boostRecoveryDeadline(ctx context.Context, rule *config.Rule, recovering string, now time.Time) (time.Time, bool) {
+// Check the last-quarter reserve at admission and at the queue cutoff, when
+// fallback health and local capacity may differ from those at queue entry.
+func boostRecoveryDeadline(ctx context.Context, rule *config.Rule, now time.Time) (time.Time, bool) {
 	deadline, ok := ctx.Deadline()
-	if !ok || !deadline.After(now) || !config.IsConnectProtocol(rule.Protocol) {
+	if !ok || !deadline.After(now) || !config.IsConnectProtocol(rule.Protocol) || len(rule.Targets) < 2 {
 		return time.Time{}, false
 	}
+	return deadline.Add(-deadline.Sub(now) / 4), true
+}
+
+func (runtime *routingRuntime) boostRecoveryFallback(rule *config.Rule, recovering string, now time.Time) string {
 	for _, target := range rule.Targets {
 		if target == nil || target.Address == "" || target.Address == recovering ||
 			runtime.health.unhealthy(rule, target.Address) {
 			continue
 		}
-		if !runtime.routes.snapshot(rule, target.Address, now).CircuitOpen && runtime.routes.protocolPenalty(rule, target, now) == 0 {
-			return deadline.Add(-deadline.Sub(now) / 4), true
+		if !runtime.routes.snapshot(rule, target.Address, now).CircuitOpen &&
+			runtime.routes.protocolPenalty(rule, target, now) == 0 &&
+			runtime.trafficDials.targetHasCapacity(target.Address) {
+			return target.Address
 		}
 	}
-	return time.Time{}, false
+	return ""
 }
 
 // boostRecoveryPolicy snapshots the routes that could make progress in this
@@ -1391,7 +1423,7 @@ func (runtime *routingRuntime) handleBoost(ctx context.Context, conn net.Conn, r
 	defer finishDecision()
 	decisionCtx, cancelDecision := context.WithTimeout(ctx, boostDecisionTimeout(rule))
 	defer cancelDecision()
-	key := boostRuleKey(rule)
+	key := runtime.routes.ruleID(rule)
 	var prepare boostPrepareFunc
 	if rule.ProxyProtocol != nil && rule.ProxyProtocol.Send != "" {
 		prepare = func(prepareCtx context.Context, candidate net.Conn, _ string) error {
@@ -1496,10 +1528,7 @@ func (runtime *routingRuntime) handleBoost(ctx context.Context, conn net.Conn, r
 	dial := boostDialFunc(func(dialCtx context.Context, addr string) (net.Conn, error) {
 		return runtime.dialRouteTarget(dialCtx, rule, addr)
 	})
-	winner, err := func() (dialResult, error) {
-		defer runtime.releaseBoostRecoveryProbe(rule, recovery)
-		return runtime.raceBoostTargetsPreparedWithRecovery(decisionCtx, rule, dial, prepare, recovery)
-	}()
+	winner, err := runtime.raceBoostTargetsPreparedWithRecovery(decisionCtx, rule, dial, prepare, recovery)
 	if err != nil {
 		setPendingConnectClientFailure(conn, err)
 		if isDialBulkheadError(err) {

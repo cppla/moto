@@ -9,6 +9,30 @@ import (
 	"time"
 )
 
+func TestStreamingConnectBodyBuffer(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		streaming bool
+		maxFrame  int
+		length    int64
+		want      int
+	}{
+		{"default frame", true, 16 << 10, -1, 16 << 10},
+		{"peer limit", true, 24 << 10, -1, 24 << 10},
+		{"relay size", true, 32 << 10, -1, 32 << 10},
+		{"large frame", true, 1 << 20, -1, 32 << 10},
+		{"known length", true, 1 << 20, 123, 124},
+		{"other request", false, 1 << 20, -1, 512 << 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cs := clientStream{streamingConnect: tc.streaming, reqBodyContentLength: tc.length}
+			if got := cs.frameScratchBufferLen(tc.maxFrame); got != tc.want {
+				t.Fatalf("body buffer size = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestResponseContentLengthScope(t *testing.T) {
 	for _, tc := range []struct {
 		method     string

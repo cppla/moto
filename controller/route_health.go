@@ -214,6 +214,8 @@ type routeRecoveryClaim struct {
 }
 
 type routeHealthRegistry struct {
+	ruleIDs map[*config.Rule]string // populated before publication, then read-only
+
 	sync.Mutex
 	states                map[routeHealthKey]*routeHealthState
 	nextAttempt           uint64
@@ -260,7 +262,7 @@ func (registry *routeHealthRegistry) claimExploration(
 	if registry == nil || rule == nil || target == nil || target.Address == "" {
 		return routeExplorationLease{}, false
 	}
-	ruleID := boostRuleKey(rule)
+	ruleID := registry.ruleID(rule)
 	key := routeHealthKey{rule: ruleID, addr: target.Address}
 
 	registry.Lock()
@@ -313,7 +315,7 @@ func (registry *routeHealthRegistry) claimRecoveryProbe(
 	if registry == nil || rule == nil || len(rule.Targets) == 0 {
 		return routeRecoveryLease{}, false
 	}
-	ruleID := boostRuleKey(rule)
+	ruleID := registry.ruleID(rule)
 	registry.Lock()
 	defer registry.Unlock()
 	if claim, exists := registry.recovery[ruleID]; exists {
@@ -384,7 +386,7 @@ func (registry *routeHealthRegistry) recoveryProbeDue(rule *config.Rule, now tim
 	if registry == nil || rule == nil || len(rule.Targets) == 0 {
 		return false
 	}
-	ruleID := boostRuleKey(rule)
+	ruleID := registry.ruleID(rule)
 	registry.Lock()
 	defer registry.Unlock()
 	if claim, exists := registry.recovery[ruleID]; exists && now.Before(claim.expires) {
@@ -437,11 +439,20 @@ func (registry *routeHealthRegistry) releaseProtocolProbe(rule *config.Rule, tar
 	registry.protocolProbeRelease(rule, target, lease.token)
 }
 
-func routeKey(rule *config.Rule, addr string) (routeHealthKey, bool) {
+// Only a generation's private, validated rules have immutable identities.
+// Compatibility callers can still supply or change their own rule between calls.
+func (registry *routeHealthRegistry) ruleID(rule *config.Rule) string {
+	if id, ok := registry.ruleIDs[rule]; ok {
+		return id
+	}
+	return boostRuleKey(rule)
+}
+
+func (registry *routeHealthRegistry) routeKey(rule *config.Rule, addr string) (routeHealthKey, bool) {
 	if rule == nil || addr == "" {
 		return routeHealthKey{}, false
 	}
-	return routeHealthKey{rule: boostRuleKey(rule), addr: addr}, true
+	return routeHealthKey{rule: registry.ruleID(rule), addr: addr}, true
 }
 
 // routeBegin atomically admits a regular attempt or claims the sole half-open
@@ -452,7 +463,13 @@ func routeBegin(rule *config.Rule, addr string, now time.Time) (routeAttempt, er
 }
 
 func (registry *routeHealthRegistry) begin(rule *config.Rule, addr string, now time.Time) (routeAttempt, error) {
-	key, ok := routeKey(rule, addr)
+	return registry.beginWithProbePolicy(rule, addr, now, true)
+}
+
+// Pooled connections and background replenishment must never claim a half-open
+// probe, even if a circuit opened and became due after an earlier snapshot.
+func (registry *routeHealthRegistry) beginWithProbePolicy(rule *config.Rule, addr string, now time.Time, allowProbe bool) (routeAttempt, error) {
+	key, ok := registry.routeKey(rule, addr)
 	if !ok {
 		return routeAttempt{}, nil
 	}
@@ -464,7 +481,7 @@ func (registry *routeHealthRegistry) begin(rule *config.Rule, addr string, now t
 		state = newRouteHealthState(rule)
 		registry.states[key] = state
 	}
-	if state.circuitOpen && (now.Before(state.openUntil) || state.halfOpen) {
+	if state.circuitOpen && (!allowProbe || now.Before(state.openUntil) || state.halfOpen) {
 		return routeAttempt{}, ErrCircuitOpen
 	}
 	registry.nextAttempt++
@@ -654,7 +671,7 @@ func routeSnapshot(rule *config.Rule, addr string, now time.Time) routeHealthSna
 }
 
 func (registry *routeHealthRegistry) snapshot(rule *config.Rule, addr string, now time.Time) routeHealthSnapshot {
-	key, ok := routeKey(rule, addr)
+	key, ok := registry.routeKey(rule, addr)
 	if !ok {
 		return routeHealthSnapshot{}
 	}
@@ -684,7 +701,7 @@ func (registry *routeHealthRegistry) clear(rules []*config.Rule) {
 	keys := make(map[string]struct{}, len(rules))
 	for _, rule := range rules {
 		if rule != nil {
-			keys[boostRuleKey(rule)] = struct{}{}
+			keys[registry.ruleID(rule)] = struct{}{}
 		}
 	}
 	registry.Lock()
@@ -772,7 +789,7 @@ func (registry *routeHealthRegistry) selectTargetSelections(
 		protocolPenalties[target] = registry.protocolPenalty(rule, target, now)
 	}
 
-	ruleID := boostRuleKey(rule)
+	ruleID := registry.ruleID(rule)
 	unobserved := make([]routeCandidate, 0, len(rule.Targets))
 	observed := make([]routeCandidate, 0, len(rule.Targets))
 	seenAddresses := make(map[string]struct{}, len(rule.Targets))

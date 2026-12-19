@@ -1146,6 +1146,15 @@ func connectProxyStatusAllowsProtocolFallback(statusCode int) bool {
 
 func connectProxyRouteObservationError(err error) error {
 	if connectProxyErrorIsRouteNeutral(err) {
+		// A local cleanup wait cannot establish reachability. Release a
+		// half-open probe without changing prior failures. A concrete
+		// response from a later fallback still takes precedence.
+		if errors.Is(err, errHTTP2SetupCleanupDeadline) {
+			status := connectProxyFinalStatusError(err)
+			if status == nil || !connectProxyStatusIsRouteNeutral(status.statusCode) {
+				return context.Canceled
+			}
+		}
 		return errRouteReachable
 	}
 	h2, h3 := connectProxySetupFailureGroups(err)

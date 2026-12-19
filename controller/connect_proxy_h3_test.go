@@ -1819,14 +1819,14 @@ func TestConnectProxyRouteNeutralErrors(t *testing.T) {
 }
 
 func startHTTP3ConnectTestServer(
-	t *testing.T,
+	t testing.TB,
 	handler http.Handler,
 ) (string, *x509.CertPool, func(), *atomic.Int64) {
 	return startHTTP3ConnectTestServerWithQUICConfig(t, handler, nil)
 }
 
 func startHTTP3ConnectTestServerWithQUICConfig(
-	t *testing.T,
+	t testing.TB,
 	handler http.Handler,
 	quicConfig *quic.Config,
 ) (string, *x509.CertPool, func(), *atomic.Int64) {

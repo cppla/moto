@@ -497,7 +497,7 @@ func (writer httpConnectIntegrationFlushWriter) Write(data []byte) (int, error) 
 	return count, err
 }
 
-func newHTTPConnectIntegrationUpstream(t *testing.T, protocol string, handler http.HandlerFunc) (*config.Target, func(*routingRuntime)) {
+func newHTTPConnectIntegrationUpstream(t testing.TB, protocol string, handler http.HandlerFunc) (*config.Target, func(*routingRuntime)) {
 	t.Helper()
 	if protocol == config.ConnectProxyH2 {
 		proxy := newHTTP2ConnectTestServer(t, handler)
@@ -538,7 +538,7 @@ func httpConnectIntegrationRule(mode string, targets ...*config.Target) *config.
 	}
 }
 
-func startHTTPConnectIntegrationServer(t *testing.T, rule *config.Rule, install func(*routingRuntime)) *Server {
+func startHTTPConnectIntegrationServer(t testing.TB, rule *config.Rule, install func(*routingRuntime)) *Server {
 	t.Helper()
 	server, err := NewServer([]*config.Rule{rule})
 	if err != nil {
@@ -567,7 +567,7 @@ func startHTTPConnectIntegrationServer(t *testing.T, rule *config.Rule, install 
 	return server
 }
 
-func dialHTTPConnectIntegrationClient(t *testing.T, server *Server) *net.TCPConn {
+func dialHTTPConnectIntegrationClient(t testing.TB, server *Server) *net.TCPConn {
 	t.Helper()
 	connection, err := net.DialTimeout("tcp", server.listeners[0].listener.Addr().String(), time.Second)
 	if err != nil {
@@ -580,14 +580,14 @@ func dialHTTPConnectIntegrationClient(t *testing.T, server *Server) *net.TCPConn
 	return connection.(*net.TCPConn)
 }
 
-func writeHTTPConnectIntegrationRequest(t *testing.T, connection net.Conn, destination string) {
+func writeHTTPConnectIntegrationRequest(t testing.TB, connection net.Conn, destination string) {
 	t.Helper()
 	if _, err := fmt.Fprintf(connection, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", destination, destination); err != nil {
 		t.Fatalf("write local HTTP CONNECT request: %v", err)
 	}
 }
 
-func readHTTPConnectIntegrationResponse(t *testing.T, reader *bufio.Reader) *http.Response {
+func readHTTPConnectIntegrationResponse(t testing.TB, reader *bufio.Reader) *http.Response {
 	t.Helper()
 	response, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
 	if err != nil {

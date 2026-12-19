@@ -32,6 +32,10 @@ type boostWinnerCacheRegistry struct {
 }
 
 type boostRuntime struct {
+	// A foreground race can return while a canceled candidate is still
+	// unwinding. Generation cleanup joins these workers before removing
+	// their route, proxy and metric state.
+	candidates   sync.WaitGroup
 	cache        *boostWinnerCacheRegistry
 	revalidating sync.Map // map[string]*boostRevalidation
 }
@@ -115,7 +119,7 @@ func (runtime *routingRuntime) inheritUnchangedState(previous *routingRuntime, o
 	runtime.routes.Lock()
 	for _, pair := range pairs {
 		for _, target := range pair.new.Targets {
-			key, ok := routeKey(pair.old, target.Address)
+			key, ok := previous.routes.routeKey(pair.old, target.Address)
 			if !ok {
 				continue
 			}
@@ -137,7 +141,7 @@ func (runtime *routingRuntime) inheritUnchangedState(previous *routingRuntime, o
 	previous.boost.cache.Lock()
 	runtime.boost.cache.Lock()
 	for _, pair := range pairs {
-		key := boostRuleKey(pair.old)
+		key := previous.routes.ruleID(pair.old)
 		entry, ok := previous.boost.cache.entries[key]
 		if ok && now.Before(entry.expires) {
 			runtime.boost.cache.entries[key] = entry
@@ -215,6 +219,7 @@ func (runtime *routingRuntime) clear(rules []*config.Rule) {
 		return
 	}
 	runtime.waitBoostRevalidations(rules)
+	runtime.boost.candidates.Wait()
 	runtime.routes.clear(rules)
 	runtime.connectProxy.close()
 
@@ -223,7 +228,7 @@ func (runtime *routingRuntime) clear(rules []*config.Rule) {
 		if rule == nil {
 			continue
 		}
-		key := boostRuleKey(rule)
+		key := runtime.routes.ruleID(rule)
 		runtime.deleteBoostWinnerLocked(key)
 		runtime.boost.revalidating.Delete(key)
 		runtime.roundRobin.Delete(rule)

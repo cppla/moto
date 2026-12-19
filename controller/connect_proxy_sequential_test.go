@@ -11,8 +11,129 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestConnectProxyH2FirstSharesRemainingDeadline(t *testing.T) {
+	const setup = 1200 * time.Millisecond
+	for _, tc := range []struct {
+		name       string
+		timeout    time.Duration
+		failEarly  bool
+		h3Budget   time.Duration
+		wantExpiry bool
+	}{
+		{name: "both_attempts_expire", timeout: 2 * time.Second, h3Budget: time.Second, wantExpiry: true},
+		{name: "first_attempt_succeeds", timeout: 4 * time.Second},
+		{name: "unused_time_reaches_fallback", timeout: 2 * time.Second, failEarly: true, h3Budget: 1800 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var h2Budget, h3Budget time.Duration
+				dial := func(budget *time.Duration, failEarly bool) connectProxyDialFunc {
+					return func(ctx context.Context, _ *config.Target, _ string) (net.Conn, error) {
+						deadline, ok := ctx.Deadline()
+						if !ok || *budget != 0 {
+							t.Fatal("missing deadline or duplicate attempt")
+						}
+						*budget = time.Until(deadline)
+						if failEarly {
+							time.Sleep(200 * time.Millisecond)
+							return nil, io.ErrUnexpectedEOF
+						}
+						select {
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						case <-time.After(setup):
+							return &relayEOFConn{}, nil
+						}
+					}
+				}
+				manager := &connectProxyManager{dialers: map[string]connectProxyDialFunc{
+					config.ConnectProxyH2: dial(&h2Budget, tc.failEarly),
+					config.ConnectProxyH3: dial(&h3Budget, false),
+				}}
+				target := &config.Target{ConnectProxy: &config.ConnectProxyConfig{
+					Protocols: []string{config.ConnectProxyH2, config.ConnectProxyH3},
+				}}
+				ctx, cancel := context.WithTimeout(t.Context(), tc.timeout)
+				defer cancel()
+				conn, err := manager.dial(ctx, target, "site.example:443")
+				if conn != nil {
+					defer conn.Close()
+				}
+				if h2Budget != tc.timeout/2 || h3Budget != tc.h3Budget {
+					t.Fatalf("H2 budget %s, H3 budget %s, want %s and %s", h2Budget, h3Budget, tc.timeout/2, tc.h3Budget)
+				}
+				if tc.wantExpiry {
+					if conn != nil || !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("want setup timeout, got %v, %v", conn, err)
+					}
+				} else if err != nil || conn == nil {
+					t.Fatalf("want established tunnel, got %v, %v", conn, err)
+				}
+			})
+		})
+	}
+}
+
+func TestDialBulkheadSkipsUnavailableCircuitBeforeWaiting(t *testing.T) {
+	for _, state := range []string{"cooling", "probe-in-flight"} {
+		t.Run(state, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// A previous dial still holds the first target's only slot.
+				// Waiting for it would consume the entire decision budget.
+				const first, second = "first.example:443", "second.example:443"
+				bulkhead := newDialBulkhead(2, 1, trafficDialWaitLimit)
+				r := newRoutingRuntimeWithDialResources(nil, bulkhead)
+				defer r.stopBackground()
+				holder, _, err := bulkhead.acquire(t.Context(), first)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer holder.release()
+				rule := &config.Rule{Name: t.Name(), Mode: config.ModeNormal, Protocol: config.ProtocolHTTP}
+				for _, addr := range []string{first, second} {
+					rule.Targets = append(rule.Targets, &config.Target{
+						Address: addr, ConnectProxy: &config.ConnectProxyConfig{Protocols: []string{config.ConnectProxyH2}},
+					})
+				}
+				tripRouteInRegistry(t, r.routes, rule, first, time.Now())
+				if state == "probe-in-flight" {
+					time.Sleep(routeInitialCooldown)
+					probe, err := r.routes.begin(rule, first, time.Now())
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer func() { routeObserve(probe, 0, context.Canceled, time.Now()) }()
+				}
+				before := r.routes.snapshot(rule, first, time.Now())
+				var dials []string
+				r.connectProxy.dialers[config.ConnectProxyH2] = func(_ context.Context, target *config.Target, _ string) (net.Conn, error) {
+					dials = append(dials, target.Address)
+					return &relayEOFConn{}, nil
+				}
+				ctx, cancel := context.WithTimeout(withConnectDestination(t.Context(), "site.example:443"), 100*time.Millisecond)
+				defer cancel()
+				started := time.Now()
+				conn, _, addr, err := r.dialSequentialConnectProxyTargets(ctx, rule, 0)
+				if conn != nil {
+					defer conn.Close()
+				}
+				if elapsed := time.Since(started); err != nil || conn == nil || addr != second || elapsed != 0 || len(dials) != 1 || dials[0] != second {
+					t.Fatalf("fallback after %v: addr=%q dials=%v err=%v, want immediate second target", elapsed, addr, dials, err)
+				}
+				if after := r.routes.snapshot(rule, first, time.Now()); after != before {
+					t.Fatalf("skipped circuit changed: before=%+v after=%+v", before, after)
+				}
+				if got := bulkhead.snapshot(); got.Waiting != 0 || got.Active != 1 || got.ActiveByTarget[first] != 1 {
+					t.Fatalf("unbalanced admission: %+v", got)
+				}
+			})
+		})
+	}
+}
 
 type sequentialConnectProxyCase struct {
 	name       string

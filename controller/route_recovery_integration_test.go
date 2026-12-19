@@ -300,6 +300,8 @@ func TestHandleBoostCanceledRecoveryReleasesLeaseWithoutRouteFailure(t *testing.
 	holder.release()
 	holderReleased = true
 
+	// Cancellation returns before the candidate finishes releasing its recovery lease.
+	runtime.boost.candidates.Wait()
 	runtime.routes.Lock()
 	_, leaseRetained := runtime.routes.recovery[boostRuleKey(rule)]
 	runtime.routes.Unlock()

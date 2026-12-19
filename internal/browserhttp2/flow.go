@@ -33,7 +33,15 @@ func (f *inflow) init(n int32) {
 // It returns the number of bytes to send in a WINDOW_UPDATE frame to the peer.
 // Window updates are accumulated and sent when the unsent capacity
 // is at least inflowMinRefresh or will at least double the peer's available window.
-func (f *inflow) add(n int) (connAdd int32) {
+func (f *inflow) add(n int) int32 {
+	return f.addForRead(n, false)
+}
+
+// addForRead can combine WINDOW_UPDATEs on streaming CONNECT. Only hold
+// extra credit while the advertised receive window has at least 1 MiB left.
+// A DATA frame that takes the window below this guard rechecks pending
+// credit even if the frame has no padding and the reader is idle.
+func (f *inflow) addForRead(n int, streamingConnect bool) (connAdd int32) {
 	if n < 0 {
 		panic("negative update")
 	}
@@ -45,8 +53,12 @@ func (f *inflow) add(n int) (connAdd int32) {
 		panic("flow control update exceeds maximum window size")
 	}
 	f.unsent = int32(unsent)
-	if f.unsent < inflowMinRefresh && f.unsent < f.avail {
-		// If there aren't at least inflowMinRefresh bytes of window to send,
+	refresh := int32(inflowMinRefresh)
+	if streamingConnect && f.avail >= 1<<20 {
+		refresh = 256 << 10
+	}
+	if f.unsent < refresh && f.unsent < f.avail {
+		// If there aren't at least refresh bytes of window to send,
 		// and this update won't at least double the window, buffer the update for later.
 		return 0
 	}

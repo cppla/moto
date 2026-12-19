@@ -112,7 +112,7 @@ func (manager *prewarmManager) ensureForRule(rule *config.Rule, addr string, des
 	if pool == nil {
 		pool = manager.newPool(addr, desired)
 		if rule != nil {
-			pool.rules[boostRuleKey(rule)] = rule
+			pool.rules[manager.runtime.routes.ruleID(rule)] = rule
 		}
 		manager.pools[addr] = pool
 		pool.start()
@@ -123,7 +123,7 @@ func (manager *prewarmManager) ensureForRule(rule *config.Rule, addr string, des
 
 	pool.mu.Lock()
 	if rule != nil {
-		pool.rules[boostRuleKey(rule)] = rule
+		pool.rules[manager.runtime.routes.ruleID(rule)] = rule
 	}
 	if desired > pool.desired {
 		pool.desired = desired
@@ -257,11 +257,10 @@ func (p *prewarmPool) dialOne() {
 	attempts := make([]trackedAttempt, 0, len(rules))
 	started := time.Now()
 	for _, rule := range rules {
-		if p.manager.runtime.health.unhealthy(rule, p.addr) ||
-			p.manager.runtime.routes.snapshot(rule, p.addr, started).CircuitOpen {
+		if p.manager.runtime.health.unhealthy(rule, p.addr) {
 			continue
 		}
-		attempt, err := p.manager.runtime.routes.begin(rule, p.addr, started)
+		attempt, err := p.manager.runtime.routes.beginWithProbePolicy(rule, p.addr, started, false)
 		if err == nil {
 			attempts = append(attempts, trackedAttempt{rule: rule, attempt: attempt})
 		}
@@ -466,52 +465,58 @@ func (runtime *routingRuntime) outboundDialRouteWithOptions(
 	}
 	now := time.Now()
 	snapshot := runtime.routes.snapshot(rule, addr, now)
+	// A cooling route or someone else's half-open probe cannot use a dial
+	// slot. Don't spend the fallback's deadline waiting for one. A due probe
+	// still needs capacity before begin atomically claims it below.
+	if snapshot.CircuitOpen && !snapshot.ProbeRequired {
+		return nil, routeAttempt{}, ErrCircuitOpen
+	}
 	// A half-open route must prove itself with a fresh TCP handshake. Reusing a
 	// pooled socket would make an expired circuit look healthy without testing
 	// the current network path.
-	var pooled net.Conn
 	if rule != nil && rule.Prewarm && prewarmReuseSupported && !snapshot.ProbeRequired {
 		if conn, ok := runtime.prewarm.acquire(addr); ok {
 			if err := ctx.Err(); err != nil {
 				_ = conn.Close()
 				return nil, routeAttempt{}, err
 			}
-			pooled = conn
+			attempt, err := runtime.routes.beginWithProbePolicy(rule, addr, time.Now(), false)
+			if err == nil {
+				if onStart != nil {
+					onStart()
+				}
+				return conn, attempt, nil
+			}
+			_ = conn.Close()
+			// Recovery may have become due during pool checkout. Only a fresh
+			// dial with a permit can claim it and report the probe outcome.
+			if err != ErrCircuitOpen || !runtime.routes.snapshot(rule, addr, time.Now()).ProbeRequired {
+				return nil, routeAttempt{}, err
+			}
 		}
 	}
 
 	var permit *dialPermit
-	if pooled == nil {
-		var err error
-		if tryOnly {
-			permit, err = runtime.tryAcquireTrafficDial(ctx, rule, addr)
-		} else {
-			permit, err = runtime.acquireTrafficDial(ctx, rule, addr)
-		}
-		if err != nil {
-			return nil, routeAttempt{}, err
-		}
-		// Health can change while a request waits briefly for local dial capacity.
-		// Recheck it before claiming a route attempt or touching the network.
-		if runtime.health.unhealthy(rule, addr) {
-			permit.release()
-			return nil, routeAttempt{}, ErrActiveHealthUnhealthy
-		}
+	var err error
+	if tryOnly {
+		permit, err = runtime.tryAcquireTrafficDial(ctx, rule, addr)
+	} else {
+		permit, err = runtime.acquireTrafficDial(ctx, rule, addr)
+	}
+	if err != nil {
+		return nil, routeAttempt{}, err
+	}
+	// Health can change while a request waits briefly for local dial capacity.
+	// Recheck it before claiming a route attempt or touching the network.
+	if runtime.health.unhealthy(rule, addr) {
+		permit.release()
+		return nil, routeAttempt{}, ErrActiveHealthUnhealthy
 	}
 
 	attempt, err := runtime.routes.begin(rule, addr, time.Now())
 	if err != nil {
-		if pooled != nil {
-			_ = pooled.Close()
-		}
 		permit.release()
 		return nil, routeAttempt{}, err
-	}
-	if pooled != nil {
-		if onStart != nil {
-			onStart()
-		}
-		return pooled, attempt, nil
 	}
 
 	started := time.Now()

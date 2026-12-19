@@ -456,6 +456,7 @@ func TestDialBulkheadCapsConcurrentBoostNetworkDials(t *testing.T) {
 		t.Fatalf("Boost race error = %v", completed.err)
 	}
 	_ = completed.winner.conn.Close()
+	runtime.boost.candidates.Wait()
 	peersMu.Lock()
 	for _, peer := range peers {
 		_ = peer.Close()
@@ -574,6 +575,7 @@ func TestDialBulkheadBoostWinnerCancelsBlockedProxyPrepare(t *testing.T) {
 	if elapsed := time.Since(started); elapsed > 250*time.Millisecond {
 		t.Fatalf("Boost winner waited %s for canceled blocked prepare", elapsed)
 	}
+	runtime.boost.candidates.Wait()
 	peersMu.Lock()
 	for _, peer := range peers {
 		_ = peer.Close()

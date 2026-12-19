@@ -61,7 +61,7 @@ func newHTTP2ConnectTransport(key http2ConnectTransportKey) *xhttp2.Transport {
 			rule, _ := connectProxyRuleNameFromContext(ctx)
 			recordHandshake := metricConnectProxyHandshakeRecorder(rule, key.address, config.ConnectProxyH2)
 			connection, err := dialHTTP2TLS(ctx, network, address, tlsConfig)
-			recordHandshake(connectProxyAttemptOutcome(err))
+			recordHandshake(connectProxyAttemptOutcome(http2PhysicalSetupError(ctx, err)))
 			return connection, err
 		},
 		CountError:         metricConnectProxyH2ErrorCounter(key.address),
@@ -230,7 +230,8 @@ func (manager *http2ConnectManager) dialOnce(ctx context.Context, target *config
 
 	requestReader, requestWriter := io.Pipe()
 	streamCtx, cancelStream := context.WithCancel(context.Background())
-	setupWaiter := &http2SetupWaiter{}
+	deadline, _ := ctx.Deadline()
+	setupWaiter := &http2SetupWaiter{deadline: deadline}
 	streamCtx = withHTTP2SetupWaiter(streamCtx, setupWaiter)
 	// Retain only the bounded rule identity on the detached stream context.
 	// x/net passes it to a physical dial when needed; pooled reuse emits no

@@ -8,6 +8,7 @@ import (
 	"moto/utils"
 	"net"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -100,11 +101,6 @@ type relayResult struct {
 	StopCause      relayStopCause
 }
 
-type namedRelayResult struct {
-	direction relayDirection
-	result    relayDirectionResult
-}
-
 // relayBidirectional waits for both stream directions. A normal EOF only
 // half-closes the destination write side, so a request-side EOF cannot truncate
 // a response that is still in flight in the other direction.
@@ -114,7 +110,6 @@ func relayBidirectional(ctx context.Context, client, target net.Conn) relayResul
 	}
 
 	started := time.Now()
-	results := make(chan namedRelayResult, 2)
 	interrupt := func() {
 		_ = client.Close()
 		_ = target.Close()
@@ -134,9 +129,12 @@ func relayBidirectional(ctx context.Context, client, target net.Conn) relayResul
 		})
 	}
 
-	copyDirection := func(dst, src net.Conn, direction relayDirection) {
+	copyDirection := func(dst, src net.Conn, direction relayDirection) relayDirectionResult {
 		copied, err := copyConn(dst, src)
 		origin := relayErrorOriginUnknown
+		if err == nil {
+			err = closeWrite(dst)
+		}
 		if err != nil {
 			// An actual copy/half-close failure must unblock the other direction.
 			// Normal EOF is represented by a nil io.Copy error and does not come
@@ -144,37 +142,20 @@ func relayBidirectional(ctx context.Context, client, target net.Conn) relayResul
 			origin = stop.observeError(relayStopCause{
 				Kind: relayStopCopyError, Direction: direction,
 			})
-		} else if closeErr := closeWrite(dst); closeErr != nil {
-			err = closeErr
-			origin = stop.observeError(relayStopCause{
-				Kind: relayStopCopyError, Direction: direction,
-			})
 		}
-		results <- namedRelayResult{
-			direction: direction,
-			result: relayDirectionResult{
-				Bytes:  copied,
-				Err:    err,
-				Origin: origin,
-			},
-		}
+		return relayDirectionResult{Bytes: copied, Err: err, Origin: origin}
 	}
 
 	// The connection handler already owns a goroutine. Use it for one direction
 	// and spawn only the peer direction, instead of parking the handler while two
 	// additional copy goroutines do all relay work.
-	go copyDirection(client, target, relayDirectionTargetToClient)
-	copyDirection(target, client, relayDirectionClientToTarget)
-
+	peerDone := make(chan relayDirectionResult, 1)
+	go func() {
+		peerDone <- copyDirection(client, target, relayDirectionTargetToClient)
+	}()
 	var relay relayResult
-	for i := 0; i < 2; i++ {
-		completed := <-results
-		if completed.direction == relayDirectionClientToTarget {
-			relay.ClientToTarget = completed.result
-		} else {
-			relay.TargetToClient = completed.result
-		}
-	}
+	relay.ClientToTarget = copyDirection(target, client, relayDirectionClientToTarget)
+	relay.TargetToClient = <-peerDone
 	if stopContextWatch != nil {
 		if stopContextWatch() {
 			// A true return guarantees that the callback will not run, so this
@@ -192,12 +173,101 @@ type relayCopyUnwrapper interface {
 	unwrapForRelayCopy() net.Conn
 }
 
-// copyConn intentionally delegates to io.Copy. On Linux, Go's TCPConn fast
-// paths use splice(2) for TCP-to-TCP transfer; other platforms and unsupported
-// transports use the runtime's maintained fallback. Copy errors are not fed
-// into route health because io.Copy cannot identify which endpoint caused one.
+// Each userspace copy owns its buffer until the last Read and Write return.
+type relayBuffer [32 << 10]byte
+
+var relayBuffers = sync.Pool{New: func() any { return new(relayBuffer) }}
+
+func isConnectClient(conn net.Conn) bool {
+	switch conn.(type) {
+	case *socks5ClientConn, *httpConnectClientConn:
+		return true
+	}
+	return false
+}
+
+func copyWithRelayBuffer(dst io.Writer, src io.Reader) (int64, error) {
+	buf := relayBuffers.Get().(*relayBuffer)
+	n, err := io.CopyBuffer(dst, src, buf[:])
+	clear(buf[:])
+	relayBuffers.Put(buf)
+	return n, err
+}
+
 func copyConn(dst, src net.Conn) (int64, error) {
-	return io.Copy(relayCopyEndpoint(dst), relayCopyEndpoint(src))
+	if isConnectClient(src) || isConnectClient(dst) {
+		// Keep both wrappers: HTTP may have read ahead, and unwrapping SOCKS
+		// exposes TCPConn.WriteTo/ReadFrom which bypass the supplied buffer.
+		return copyWithRelayBuffer(dst, src)
+	}
+	dst, src = relayCopyEndpoint(dst), relayCopyEndpoint(src)
+	if runtime.GOOS == "darwin" {
+		out, writeTCP := dst.(*net.TCPConn)
+		in, readTCP := src.(*net.TCPConn)
+		if writeTCP && readTCP {
+			return copyDarwinTCP(out, in, &darwinBulkBuffers)
+		}
+	}
+	// Preserve native fast paths, including splice on Linux.
+	return io.Copy(dst, src)
+}
+
+const darwinBulkThreshold = 256 << 10
+
+type darwinBulkBuffer [128 << 10]byte
+
+// Keep one buffer per simultaneous bulk copy, up to the fixed limit.
+// Reuse released slots first so sequential transfers need only one.
+// Hold the mutex only when moving a pointer, never for allocation or I/O.
+type darwinBulkPool struct {
+	mu    sync.Mutex
+	busy  int
+	slots [64]*darwinBulkBuffer
+}
+
+var darwinBulkBuffers darwinBulkPool
+
+func (p *darwinBulkPool) take() *darwinBulkBuffer {
+	p.mu.Lock()
+	if p.busy == len(p.slots) {
+		p.mu.Unlock()
+		return nil
+	}
+	buf := p.slots[p.busy]
+	p.slots[p.busy] = nil
+	p.busy++
+	p.mu.Unlock()
+	if buf == nil {
+		buf = new(darwinBulkBuffer)
+	}
+	return buf
+}
+
+func (p *darwinBulkPool) put(buf *darwinBulkBuffer) {
+	clear(buf[:])
+	p.mu.Lock()
+	p.busy--
+	p.slots[p.busy] = buf
+	p.mu.Unlock()
+}
+
+func copyDarwinTCP(dst io.Writer, src io.Reader, pool *darwinBulkPool) (int64, error) {
+	// Darwin has no TCP splice. Hide ReaderFrom and WriterTo so io.CopyBuffer
+	// honors our buffer. Short and idle connections stay on the smaller buffer.
+	w := struct{ io.Writer }{dst}
+	prefix := io.LimitedReader{R: src, N: darwinBulkThreshold}
+	n, err := copyWithRelayBuffer(w, &prefix)
+	if err != nil || prefix.N > 0 {
+		return n, err
+	}
+	buf := pool.take()
+	if buf == nil {
+		copied, err := io.Copy(dst, src)
+		return n + copied, err
+	}
+	copied, err := io.CopyBuffer(w, struct{ io.Reader }{src}, buf[:])
+	pool.put(buf)
+	return n + copied, err
 }
 
 func relayCopyEndpoint(conn net.Conn) net.Conn {

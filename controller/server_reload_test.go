@@ -187,7 +187,7 @@ func TestReloadPreservesStateForExactlyUnchangedRules(t *testing.T) {
 	}
 }
 
-func waitReloadServerReady(t *testing.T, server *Server) {
+func waitReloadServerReady(t testing.TB, server *Server) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for !server.Ready() && time.Now().Before(deadline) {

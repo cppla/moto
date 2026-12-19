@@ -32,6 +32,15 @@ type dialBulkheadError struct {
 	scope     dialSaturationScope
 }
 
+// A recovery probe may yield to a viable fallback before the normal wait
+// limit. Recheck the fallback outside the queue lock when its reserve begins.
+type dialWaitDeadlineKey struct{}
+
+type dialWaitReserve struct {
+	at       time.Time
+	fallback func() string
+}
+
 type dialSaturationScope uint8
 
 const (
@@ -201,23 +210,66 @@ func (bulkhead *dialBulkhead) acquire(ctx context.Context, target string) (*dial
 		}
 	}()
 
-	select {
-	case <-waiter.ready:
-		if err := ctx.Err(); err != nil {
+	var check <-chan time.Time
+	reserve, _ := ctx.Value(dialWaitDeadlineKey{}).(dialWaitReserve)
+	if reserve.fallback != nil && time.Until(reserve.at) < waitLimit {
+		early := time.NewTimer(time.Until(reserve.at))
+		defer early.Stop()
+		check = early.C
+	}
+	for {
+		var scope dialSaturationScope
+		select {
+		case <-waiter.ready:
+			if err := ctx.Err(); err != nil {
+				bulkhead.cancelWaiter(waiter)
+				return nil, time.Since(started), &dialBulkheadError{target: target, cause: err}
+			}
+			return &dialPermit{bulkhead: bulkhead, target: target}, time.Since(started), nil
+		case <-ctx.Done():
 			bulkhead.cancelWaiter(waiter)
-			return nil, time.Since(started), &dialBulkheadError{target: target, cause: err}
+			return nil, time.Since(started), &dialBulkheadError{target: target, cause: ctx.Err()}
+		case <-timer.C:
+			scope = bulkhead.cancelWaiter(waiter)
+		case <-check:
+			check = nil
+			if !bulkhead.leaveForFallback(waiter, reserve.fallback()) {
+				continue // keep the original waiter, FIFO position and timeout
+			}
+			scope = dialSaturationTarget
 		}
-		return &dialPermit{bulkhead: bulkhead, target: target}, time.Since(started), nil
-	case <-ctx.Done():
-		bulkhead.cancelWaiter(waiter)
-		return nil, time.Since(started), &dialBulkheadError{target: target, cause: ctx.Err()}
-	case <-timer.C:
-		scope := bulkhead.cancelWaiter(waiter)
 		if err := ctx.Err(); err != nil {
 			return nil, time.Since(started), &dialBulkheadError{target: target, cause: err}
 		}
 		return nil, time.Since(started), &dialBulkheadError{target: target, saturated: true, scope: scope}
 	}
+}
+
+// An admitted probe will release its own global slot before falling back.
+func (bulkhead *dialBulkhead) targetHasCapacity(target string) bool {
+	if bulkhead == nil {
+		return true
+	}
+	bulkhead.mu.Lock()
+	defer bulkhead.mu.Unlock()
+	return bulkhead.activeByTarget[target] < bulkhead.perTargetLimit
+}
+
+// A queued probe holds no global slot. Withdraw it only when another target
+// can be admitted right now. A concurrent grant always wins this check.
+func (bulkhead *dialBulkhead) leaveForFallback(waiter *dialBulkheadWaiter, target string) bool {
+	if target == "" {
+		return false
+	}
+	bulkhead.mu.Lock()
+	defer bulkhead.mu.Unlock()
+	if waiter.granted || waiter.element == nil || !bulkhead.canAdmitLocked(target) {
+		return false
+	}
+	bulkhead.waiters.Remove(waiter.element)
+	waiter.element = nil
+	bulkhead.waiting--
+	return true
 }
 
 // tryAcquire admits a dial only when capacity is available at the instant of

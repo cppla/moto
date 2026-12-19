@@ -261,8 +261,14 @@ func TestHTTP3ChromeRejectsNonH3ALPN(t *testing.T) {
 
 type chromeWirePackets struct {
 	net.PacketConn
-	mu        sync.Mutex
-	datagrams [][]byte
+	mu          sync.Mutex
+	datagrams   [][]byte
+	firstFlight chan struct{}
+	firstReply  sync.Once
+}
+
+func newChromeWirePackets(socket net.PacketConn) *chromeWirePackets {
+	return &chromeWirePackets{PacketConn: socket, firstFlight: make(chan struct{})}
 }
 
 func (packets *chromeWirePackets) ReadFrom(buffer []byte) (int, net.Addr, error) {
@@ -273,10 +279,27 @@ func (packets *chromeWirePackets) ReadFrom(buffer []byte) (int, net.Addr, error)
 		// fails and the live fixture keeps receiving payload or retransmits.
 		if len(packets.datagrams) < 64 {
 			packets.datagrams = append(packets.datagrams, bytes.Clone(buffer[:n]))
+			if len(packets.datagrams) == 2 {
+				close(packets.firstFlight)
+			}
 		}
 		packets.mu.Unlock()
 	}
 	return n, address, err
+}
+
+// The pinned ClientHello spans two datagrams. On loopback an early server
+// ACK can reach the client between them, changing the destination connection
+// ID mid-flight. These fixtures exercise the initial flight before the first
+// response. Keep the wait bounded even if a test sends only one datagram.
+func (packets *chromeWirePackets) WriteTo(b []byte, addr net.Addr) (int, error) {
+	packets.firstReply.Do(func() {
+		select {
+		case <-packets.firstFlight:
+		case <-time.After(time.Second):
+		}
+	})
+	return packets.PacketConn.WriteTo(b, addr)
 }
 
 func (packets *chromeWirePackets) snapshot() [][]byte {
@@ -296,7 +319,7 @@ func chromeWireServer(t *testing.T) (string, *x509.CertPool, *chromeWirePackets,
 	if err != nil {
 		t.Fatal(err)
 	}
-	packets := &chromeWirePackets{PacketConn: socket}
+	packets := newChromeWirePackets(socket)
 	requests := &atomic.Int64{}
 	server := &http3.Server{
 		TLSConfig: &tls.Config{Certificates: []tls.Certificate{certificate}},

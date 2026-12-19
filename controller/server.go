@@ -136,7 +136,7 @@ func NewServerWithMetrics(rules []*config.Rule, metricsListen string) (*Server, 
 		s.Close()
 		return nil, fmt.Errorf("prepare routing generation: %w", err)
 	}
-	s.current.Store(generation)
+	s.publishGeneration(generation)
 	if metricsListen != "" {
 		listener, err := net.Listen("tcp", metricsListen)
 		if err != nil {
@@ -315,7 +315,10 @@ func (s *Server) acceptLoop(ctx context.Context, state *listenerState) error {
 		}
 		retryDelay = 0
 		generation, binding := s.acquireBinding(state.key)
-		if generation == nil || binding == nil {
+		// A pending accept can outlive removal and re-creation of its address.
+		// Only the listener that owns this binding may reserve its quota.
+		if binding == nil || binding.listener != state {
+			generation.release()
 			_ = conn.Close()
 			continue
 		}
@@ -443,6 +446,14 @@ func (s *Server) startListenerLocked(state *listenerState) {
 			}
 		}
 	}()
+}
+
+// publishGeneration runs during construction or with lifecycleMu held.
+func (s *Server) publishGeneration(generation *routingGeneration) {
+	for key, binding := range generation.bindings {
+		binding.listener = s.listenersByKey[key]
+	}
+	s.current.Store(generation)
 }
 
 func (s *Server) acquireBinding(key string) (*routingGeneration, *ruleBinding) {

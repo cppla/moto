@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -18,16 +19,35 @@ import (
 	xhttp2 "moto/internal/browserhttp2"
 )
 
+// TCP and UDP assign ephemeral ports independently. Keep both sockets open
+// once a common port has been reserved, before starting either server.
+func listenMixedSetup(t *testing.T) (*net.TCPListener, net.PacketConn) {
+	t.Helper()
+	for range 16 {
+		tcp, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		udp, err := net.ListenPacket("udp4", tcp.Addr().String())
+		if err == nil {
+			return tcp, udp
+		}
+		_ = tcp.Close()
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal("could not reserve a common TCP and UDP loopback port")
+	return nil, nil
+}
+
 func TestHTTP2FirstSharedH2H3SetupFailuresCountOnce(t *testing.T) {
 	for _, waiters := range []int{1, 6} {
 		t.Run(fmt.Sprintf("%d_requests", waiters), func(t *testing.T) {
-			endpoint, roots, _, _ := startHTTP3CloseObservationServer(t, "", 0)
-			listener, err := net.Listen("tcp", endpoint)
-			if err != nil {
-				t.Fatal(err)
-			}
+			listener, udp := listenMixedSetup(t)
 			defer listener.Close()
-			if err := listener.(*net.TCPListener).SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			endpoint, roots, _, _ := serveHTTP3CloseObservation(t, udp, "", 0)
+			if err := listener.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 				t.Fatal(err)
 			}
 			joined := make(chan struct{}, waiters)

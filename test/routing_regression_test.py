@@ -35,6 +35,9 @@ NAMES = sorted([
     "TestCachedBoostHardFailureStartsFallbackWithoutHedgeDelay",
     "TestCachedBoostNeutralConnectFailurePreservesRuleWinner",
     "TestCachedBoostSlowPrimaryLaunchesHedgeOnSignalAndCancelsLoser",
+    "TestCachedBoostTimerFiresAfterAdmissionDuringPrepare",
+    "TestDialBulkheadSkipsUnavailableCircuitBeforeWaiting",
+    "TestConnectRelayConcurrentPayloadAndMetrics",
     "TestFreshBoostSOCKS5UsesStaleExplorerInTopTwo",
     "TestFreshBoostRecoveryProbeFinishesBeforeSingleHealthyFallback",
     "TestFreshBoostRecoveryTimeoutLeavesHealthyFallback",
@@ -165,7 +168,7 @@ class RoutingRegressionTests(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
 
     def test_fixed_selection_matches_only_the_pinned_tests(self):
-        self.assertEqual(len(NAMES), 59)
+        self.assertEqual(len(NAMES), 62)
         self.assertEqual(RUNNER.REQUIRED_TESTS, set(NAMES))
         for name in NAMES:
             self.assertIsNotNone(re.fullmatch(RUNNER.TEST_PATTERN, name))

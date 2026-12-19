@@ -306,15 +306,20 @@ func waitHTTP3PhysicalCloseEntry(t *testing.T, observed *observer.ObservedLogs, 
 
 func startHTTP3CloseObservationServer(t *testing.T, authorization string, idleTimeout time.Duration) (string, *x509.CertPool, <-chan *quic.Conn, *atomic.Int64) {
 	t.Helper()
+	packetConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen for real H3 fixture: %v", err)
+	}
+	return serveHTTP3CloseObservation(t, packetConn, authorization, idleTimeout)
+}
+
+func serveHTTP3CloseObservation(t *testing.T, packetConn net.PacketConn, authorization string, idleTimeout time.Duration) (string, *x509.CertPool, <-chan *quic.Conn, *atomic.Int64) {
+	t.Helper()
 	certificateSource := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	certificate := certificateSource.TLS.Certificates[0]
 	roots := x509.NewCertPool()
 	roots.AddCert(certificateSource.Certificate())
 	certificateSource.Close()
-	packetConn, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen for real H3 fixture: %v", err)
-	}
 	connections := make(chan *quic.Conn, 8)
 	count := new(atomic.Int64)
 	server := &http3.Server{

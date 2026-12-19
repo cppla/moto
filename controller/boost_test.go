@@ -71,13 +71,40 @@ func TestBoostRuleKeyIncludesRouteIdentity(t *testing.T) {
 func BenchmarkCachedBoostConnect(b *testing.B) {
 	r := newRoutingRuntime()
 	defer r.stopBackground()
-	rule := hedgedBoostTestRule("cached-connect-benchmark", "127.0.0.1:9006",
-		"a.example.net:443", "b.example.net:443", "c.example.net:443", "d.example.net:443")
+	rule := benchmarkConnectRule("a.example.net:443", "b.example.net:443", "c.example.net:443", "d.example.net:443")
+	benchmarkCachedBoostConnect(b, r, rule)
+}
+
+// Exercise the server's immutable rule snapshot at ordinary and maximum sizes.
+func BenchmarkCachedBoostGeneration(b *testing.B) {
+	for _, count := range []int{4, 128} {
+		b.Run(fmt.Sprintf("targets=%d", count), func(b *testing.B) {
+			addresses := make([]string, count)
+			for i := range addresses {
+				addresses[i] = fmt.Sprintf("proxy-%03d.example.net:443", i)
+			}
+			rule := benchmarkConnectRule(addresses...)
+			generation, err := newRoutingGeneration(1, []*config.Rule{rule}, []string{rule.Listen}, nil, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer generation.retire()
+			benchmarkCachedBoostConnect(b, generation.runtime, generation.rules[0])
+		})
+	}
+}
+
+func benchmarkConnectRule(addresses ...string) *config.Rule {
+	rule := hedgedBoostTestRule("cached-connect-benchmark", "127.0.0.1:9006", addresses...)
 	rule.Protocol = config.ProtocolHTTP
 	rule.Timeout = 2000
 	for _, target := range rule.Targets {
 		target.ConnectProxy = &config.ConnectProxyConfig{Protocols: []string{config.ConnectProxyH2, config.ConnectProxyH3}}
 	}
+	return rule
+}
+
+func benchmarkCachedBoostConnect(b *testing.B, r *routingRuntime, rule *config.Rule) {
 	r.connectProxy.dialers[config.ConnectProxyH2] = func(context.Context, *config.Target, string) (net.Conn, error) {
 		return &relayEOFConn{}, nil
 	}
@@ -254,6 +281,7 @@ func TestCachedBoostActiveHealthExclusionDoesNotConsumeTargetAttempt(t *testing.
 	if outcome.winner.addr != "fallback-works:443" {
 		t.Fatalf("winner = %q, want fallback-works:443", outcome.winner.addr)
 	}
+	runtime.boost.candidates.Wait()
 	dialedMu.Lock()
 	defer dialedMu.Unlock()
 	if len(dialed) != 3 {
@@ -763,6 +791,7 @@ func TestCachedBoostHardFailureStartsFallbackWithoutHedgeDelay(t *testing.T) {
 		!outcome.fallbackStarted || outcome.hedged {
 		t.Fatalf("outcome = %+v, want immediate fallback winner after cached failure", outcome)
 	}
+	runtime.boost.candidates.Wait()
 	select {
 	case <-standbyCanceled:
 	default:
@@ -1091,6 +1120,7 @@ func TestConcurrentFreshBoostUsesOnePeriodicExplorerWithoutWaiting(t *testing.T)
 	if !progressed {
 		t.Fatal("sibling Boost request waited for another request's periodic explorer")
 	}
+	runtime.boost.candidates.Wait()
 	if got := staleAcquires.Load(); got != 1 {
 		t.Fatalf("stale explorer admissions = %d, want 1", got)
 	}
@@ -1511,6 +1541,40 @@ func TestConcurrentFreshBoostUsesOneCircuitRecoveryProbeWithoutBlockingSiblings(
 	}
 }
 
+func TestCachedBoostTimerFiresAfterAdmissionDuringPrepare(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newRoutingRuntime()
+		defer r.stopBackground()
+		const primary, backup = "primary:443", "backup:443"
+		rule := hedgedBoostTestRule(t.Name(), "127.0.0.1:9006", primary, backup)
+		const queue, delay = 80 * time.Millisecond, 25 * time.Millisecond
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		started := time.Now()
+		dial := func(_ context.Context, _ *config.Rule, addr string, opts boostRouteDialOptions) (net.Conn, routeAttempt, error) {
+			if addr == primary {
+				time.Sleep(queue)
+			} else if elapsed := time.Since(started); addr != backup || elapsed != queue+delay || !opts.tryOnly {
+				t.Errorf("unexpected hedge: target=%s elapsed=%v tryOnly=%v", addr, elapsed, opts.tryOnly)
+			}
+			opts.onStart()
+			return &relayEOFConn{}, routeAttempt{}, nil
+		}
+		prepare := func(ctx context.Context, _ net.Conn, addr string) error {
+			if addr == primary {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		}
+		out, err := r.raceCachedBoostTargetWithDial(ctx, rule, primary, dial, prepare, delay, nil)
+		if err != nil || out.winner.addr != backup || !out.hedged {
+			t.Fatalf("winner=%q hedged=%v err=%v", out.winner.addr, out.hedged, err)
+		}
+		_ = out.winner.conn.Close()
+	})
+}
+
 func TestCachedBoostSlowPrimaryLaunchesHedgeOnSignalAndCancelsLoser(t *testing.T) {
 	resetProcessMetricsForTest()
 	runtime := newRoutingRuntime()
@@ -1571,6 +1635,7 @@ func TestCachedBoostSlowPrimaryLaunchesHedgeOnSignalAndCancelsLoser(t *testing.T
 	if got.outcome.winner.addr != "fallback:443" || !got.outcome.hedged || got.outcome.cachedFailed {
 		t.Fatalf("outcome = %+v, want delayed fallback winner and neutral canceled primary", got.outcome)
 	}
+	runtime.boost.candidates.Wait()
 	select {
 	case <-primaryCanceled:
 	default:
@@ -1660,6 +1725,7 @@ func TestCachedBoostHedgeCapacitySkipKeepsPrimaryAlive(t *testing.T) {
 	if got.outcome.winner.addr != "cached:443" {
 		t.Fatalf("winner = %s, want primary", got.outcome.winner.addr)
 	}
+	runtime.boost.candidates.Wait()
 	if snapshot := bulkhead.snapshot(); snapshot.Active != 0 || snapshot.Waiting != 0 {
 		t.Fatalf("bulkhead leaked after hedge: %+v", snapshot)
 	}
@@ -1861,6 +1927,7 @@ func TestCachedBoostRetriesLateCapacityResultAfterPrimaryFailure(t *testing.T) {
 	if calls := fallbackCalls.Load(); calls != 2 {
 		t.Fatalf("fallback calls = %d, want optional attempt plus required retry", calls)
 	}
+	runtime.boost.candidates.Wait()
 	select {
 	case <-standbyCanceled:
 	default:
@@ -2182,6 +2249,7 @@ func TestRaceBoostTargetsClosesEveryLoser(t *testing.T) {
 		t.Fatalf("raceBoostTargets() error = %v", err)
 	}
 
+	defaultRoutingRuntime.boost.candidates.Wait()
 	open := 0
 	for addr, conn := range connections {
 		if !dialed[addr] {

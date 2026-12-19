@@ -19,7 +19,7 @@ Moto 是轻量级、自适应的 TCP 网关，也可以把本地 SOCKS5 或 HTTP
 - **自适应选路：** 顺序故障切换、首包与 TLS SNI/ALPN 分类、近期建连质量评估、候选竞速、主动健康检查、故障隔离和恢复探测都在一个进程内完成。
 - **协议透明：** 默认 `protocol: "tcp"` 不终止 TLS、不改写流量，也不要求接入 SDK；HTTP(S)、WebSocket、SSH、SOCKS5 和私有 TCP 协议均可直接使用。
 - **CONNECT 桥接：** `protocol: "socks5"` 接收标准 SOCKS5 CONNECT，`protocol: "http"` 接收 HTTP/1.1 CONNECT；两者向上游代理发送带可选 Basic Auth 的 HTTP/3 或 HTTP/2 CONNECT 请求；配置 H3 优先、H2 兜底时，可安全重试的 H3 故障会在同一决策期限内回退 H2。
-- **高效转发：** 稳定字节流直接交给 `io.Copy`；Linux 上符合条件的 TCP→TCP 路径通常由 Go 运行时自动使用 `splice(2)` 零拷贝，不支持时自动回退。
+- **高效转发**　Linux 上符合条件的 TCP→TCP 转发使用 Go 的 `splice(2)` 快速路径。macOS 大流量 TCP 转发按需借用较大缓冲区。CONNECT 隧道复用 32 KiB 缓冲区。
 - **轻而可靠：** 单个 Go 二进制加一份 JSON 即可运行，同时内置严格配置校验、资源上限、访问控制、Prometheus 指标、优雅退出和跨平台发布。
 
 ## 30 秒启动
@@ -246,6 +246,8 @@ SOCKS5 到 H3/H2 CONNECT 的完整规则已经整合到 [config/setting.json](co
 
 `protocols` 按配置顺序尝试。Moto 支持 H3/H2 连接复用、自动故障切换、持续退化冷却、数据面恢复验证和自适应选路；这些策略由程序内部管理，无需额外调节。Moto 始终校验证书与 `serverName`，上游拒绝也不会被误报为 SOCKS 成功。
 
+同一目标的多个协议共用剩余建连时间。假设开始拨号时还剩 2000 毫秒，按 `["h2", "h3"]` 尝试时 H2 最多先用约 1000 毫秒。如果 H2 在 200 毫秒后遇到可重试的错误，H3 还可以使用约 1800 毫秒。若单目标冷启动时两个协议经常连续超时，可先对比单协议建连耗时，再评估是否增加规则的 `timeout`。增加时限也可能延后故障回退。已建立隧道的存续时间不受这个时限限制。
+
 HTTP/2 使用保守的协议级 PING 健康检测，识别并释放失联连接，后续请求可重新建连。健康的空闲隧道不会仅因没有业务流量而被关闭；失效连接上的已有隧道需要客户端重新连接。
 
 SOCKS5 和 HTTP CONNECT 模式使用独立的协议连接管理，因此必须保持 `prewarm: false`，也不能与 `regex`、`tls`、HTTP health check 或 PROXY protocol 组合。Basic Auth 凭据存放在 JSON 中，应严格限制配置文件权限。Moto 会在启动前校验配置，无效配置不会投入运行。
@@ -385,6 +387,22 @@ make ci
 make build
 ./bin/moto --version
 ```
+
+常规构建使用 [go.mod](go.mod) 固定的 [cppla/quic-go](https://github.com/cppla/quic-go) 和 [cppla/utls](https://github.com/cppla/utls)。可用 `go version -m ./bin/moto` 核对这两个依赖的提交和校验和。
+
+需要联调尚未发布的本地修改时，可将三个仓库放在同一父目录，或用 `QUIC_GO_DIR` 和 `UTLS_DIR` 指定目录。以下命令用临时模块文件编译当前工作区的修改，保持 `go.mod`、`go.sum` 和常规 `make build` 的依赖版本不变。
+
+```bash
+make test-local-forks
+make build-local-forks
+go version -m ./bin/moto-local
+# Linux ARM64 联编输出到单独的文件
+GOOS=linux GOARCH=arm64 make build-local-forks LOCAL_FORKS_OUT=bin/moto-local-linux-arm64
+```
+
+`make test-local-forks` 运行 Moto 的竞态测试。两个库本身的测试需分别在各自的仓库中执行。联编需要 POSIX shell。用 `go version -m` 查看两处本地路径替换，版本号以 `-local-forks` 结尾。
+
+流式 CONNECT 专用的 HTTP/2 连接和 HTTP/3 连接均使用 15 MiB 的初始连接窗口和 6 MiB 的单流窗口。共享下载停读时会优先归还已读额度。连接额度完全用尽且没有可立即归还的额度时，允许一次增至 27 MiB。四条停读流各占满 6 MiB 后，其他流仍能共用 3 MiB。五条及以上停读流仍可能用尽窗口。该上限针对单条物理连接的流控额度，实际进程内存还取决于连接数和缓冲开销。
 
 依赖安全检查同时覆盖实际代码的可达漏洞，以及分支依赖、内部复制代码对应的原始上游公告。`make dependency-boundary-check` 离线核对固定版本，`make upstream-vuln` 联网查询并保存证据；候选公告需要审查，不等同于已确认影响 Moto。维护方法见[依赖维护说明](docs/DEPENDENCY-MAINTENANCE.md)。
 

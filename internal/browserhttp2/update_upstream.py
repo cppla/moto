@@ -120,13 +120,63 @@ def transform(path, source):
             "\t// ChromeProfile enables Moto's explicit HTTP/2 connection profile.\n"
             "\t// It changes advertised receive limits and matching local state together.\n"
             "\tChromeProfile bool\n\n")
+    if path == "http2/flow.go":
+        source = replace_once(source,
+            "func (f *inflow) add(n int) (connAdd int32) {\n",
+            "func (f *inflow) add(n int) int32 {\n"
+            "\treturn f.addForRead(n, false)\n"
+            "}\n\n"
+            "// addForRead can combine WINDOW_UPDATEs on streaming CONNECT. Only hold\n"
+            "// extra credit while the advertised receive window has at least 1 MiB left.\n"
+            "// A DATA frame that takes the window below this guard rechecks pending\n"
+            "// credit even if the frame has no padding and the reader is idle.\n"
+            "func (f *inflow) addForRead(n int, streamingConnect bool) (connAdd int32) {\n")
+        source = replace_once(source,
+            "\tif f.unsent < inflowMinRefresh && f.unsent < f.avail {\n"
+            "\t\t// If there aren't at least inflowMinRefresh bytes of window to send,\n",
+            "\trefresh := int32(inflowMinRefresh)\n"
+            "\tif streamingConnect && f.avail >= 1<<20 {\n"
+            "\t\trefresh = 256 << 10\n"
+            "\t}\n"
+            "\tif f.unsent < refresh && f.unsent < f.avail {\n"
+            "\t\t// If there aren't at least refresh bytes of window to send,\n")
     if path == "http2/transport.go":
+        for receiver in ("cc", "cs"):
+            source = replace_once(source, f"{receiver}.inflow.add(n)",
+                f"{receiver}.inflow.addForRead(n, cs.streamingConnect)")
+            source = replace_once(source, f"{receiver}.inflow.add(refund)",
+                f"{receiver}.inflow.addForRead(refund, batchCredit)")
+        source = replace_once(source, "\t\tsendConn := cc.inflow.addForRead(refund, batchCredit)",
+            "\t\t// A zero refund still checks pending credit after taking the\n"
+            "\t\t// DATA frame. Padding and resets use the ordinary refund policy.\n"
+            "\t\tbatchCredit := cs.streamingConnect && refund == 0\n"
+            "\t\tsendConn := cc.inflow.addForRead(refund, batchCredit)\n"
+            "\t\t// Return normal credit first. If stalled streaming CONNECTs still\n"
+            "\t\t// occupy the entire Chrome window, allow one bounded increase.\n"
+            "\t\tif cc.inflow.avail == 0 && batchCredit && cc.t.ChromeProfile &&\n"
+            "\t\t\t!cc.connectReserveDisabled && cc.pendingRefund == 0 && !cc.closed {\n"
+            "\t\t\tconst initial = initialWindowSize + chromeConnectionWindowIncrement\n"
+            "\t\t\tsendConn = cc.inflow.add((27 << 20) - initial)\n"
+            "\t\t\tcc.connectReserveDisabled = true\n"
+            "\t\t}")
+        source = replace_once(source, "func (cc *ClientConn) addStreamLocked(cs *clientStream) {\n",
+            "func (cc *ClientConn) addStreamLocked(cs *clientStream) {\n"
+            "\tif !cs.streamingConnect {\n"
+            "\t\tcc.connectReserveDisabled = true\n"
+            "\t}\n")
         source = replace_once(source, "\tisHead        bool\n",
             "\tisHead        bool\n\tisConnect bool\n\tstreamingConnect bool\n")
         source = replace_once(source, '\t\tisHead:               req.Method == "HEAD",\n',
             '\t\tisHead:               req.Method == "HEAD",\n'
             '\t\tisConnect: req.Method == http.MethodConnect,\n'
             '\t\tstreamingConnect: req.Method == http.MethodConnect && req.Body != nil && req.Body != http.NoBody && req.GetBody == nil,\n')
+        source = replace_once(source, "// Request.ContentLength+1, 512KB)).\n",
+            "// Request.ContentLength+1, 32 KiB for streaming CONNECT or 512 KiB otherwise)).\n")
+        source = replace_once(source, "\tconst max = 512 << 10\n\tn := int64(maxFrameSize)\n",
+            "\t// Each live streaming CONNECT holds this buffer even when idle.\n"
+            "\t// Moto writes at most 32 KiB per relay operation into the pipe.\n"
+            "\tmax := int64(512 << 10)\n\tif cs.streamingConnect {\n\t\tmax = 32 << 10\n\t}\n"
+            "\tn := int64(maxFrameSize)\n")
         source = replace_once(source, '\tif clens, ok := res.Header["Content-Length"]; ok {\n',
             '\t// RFC 9110 section 9.3.6: DATA after a successful CONNECT carries tunnel bytes.\n'
             '\tif cs.isConnect && statusCode >= 200 && statusCode < 300 {\n'
@@ -154,6 +204,33 @@ def transform(path, source):
             "\tif cc := rl.cc; cc.t.ChromeProfile && chromeResponseHeadersTooLarge(f, cc.t.maxHeaderListSize()) {\n"
             "\t\trl.endStreamError(cs, StreamError{StreamID: f.StreamID, Code: ErrCodeProtocol, Cause: errChromeResponseHeaderListSize})\n"
             "\t\treturn nil\n\t}\n\tif !cs.firstByte {\n")
+        source = replace_once(source,
+            "\t\tif bodyClosed != nil {\n"
+            "\t\t\t<-bodyClosed\n"
+            "\t\t}\n"
+            "\t\treturn err\n",
+            "\t\tif bodyClosed != nil {\n"
+            "\t\t\t<-bodyClosed\n"
+            "\t\t}\n"
+            "\t\tcs.discardUnclaimedResponse()\n"
+            "\t\treturn err\n")
+        source = replace_once(source,
+            "\t\t\t\twaitDone()\n"
+            "\t\t\t\treturn nil, cs.abortErr\n",
+            "\t\t\t\twaitDone()\n"
+            "\t\t\t\tcs.discardUnclaimedResponse()\n"
+            "\t\t\t\treturn nil, cs.abortErr\n")
+        source = replace_once(source, "\tpendingResets int\n",
+            "\tpendingResets int\n"
+            "\tpendingRefund int // response bytes awaiting a connection credit refund\n"
+            "\tconnectReserveDisabled bool // ordinary request seen or CONNECT reserve already used\n")
+        source = replace_once(source, "\t\t\tn = int(cs.bytesRemain)\n", "")
+        source = replace_once(source, "\t\t\treturn int(cs.bytesRemain), err\n",
+            "\t\t\t// The pipe consumed the whole read, including the truncated bytes.\n"
+            "\t\t\tcc.queueResponseRefund(n)\n"
+            "\t\t\treturn int(cs.bytesRemain), err\n")
+        source = replace_once(source, "\tunread := cs.bufPipe.Len()\n",
+            "\tunread := cs.bufPipe.takeUnread()\n")
     return annotate_upstream_lint(path, source)
 
 

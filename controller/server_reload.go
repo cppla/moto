@@ -140,10 +140,10 @@ func (s *Server) ReloadRules(ctx context.Context, rules []*config.Rule) (ReloadR
 		s.listeners = append(s.listeners, state)
 	}
 
-	// This store is the only commit point. Nothing after it can fail in a way
-	// that requires publishing the old generation again.
+	// The atomic store in publishGeneration is the only commit point.
+	// All operations that could require rollback have already succeeded.
 	next.runtime.inheritUnchangedState(old.runtime, old.rules, next.rules)
-	s.current.Store(next)
+	s.publishGeneration(next)
 	if s.serveStarted {
 		next.startBackground()
 		for _, state := range staged {

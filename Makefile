@@ -10,13 +10,23 @@ CROSS_BUILD_DIR ?= bin/cross
 REGRESSION_COUNT ?= 10
 REGRESSION_SEED ?=
 REGRESSION_OUTPUT ?= bin/routing-regression
-LDFLAGS := -s -w -buildid= -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildDate=$(BUILD_DATE)
+LDFLAGS = -s -w -buildid= -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildDate=$(BUILD_DATE)
 
 .PHONY: build check ci fmt-check workflow-check release-check mod-check dependency-boundary-check upstream-vuln test race fault-test routing-regression browser-profile-check transport-regression-check vet staticcheck vuln config-check container-context-check container-image-check bench-check bench-smoke cross-build
 
 build:
 	mkdir -p bin
 	CGO_ENABLED=0 $(GO) build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o bin/moto .
+
+.PHONY: build-local-forks test-local-forks
+LOCAL_FORKS_OUT ?= bin/moto-local
+build-local-forks: override VERSION := $(VERSION)-local-forks
+build-local-forks:
+	mkdir -p "$$(dirname "$(LOCAL_FORKS_OUT)")"
+	CGO_ENABLED=0 GO="$(GO)" sh scripts/with-local-forks.sh build -trimpath -buildvcs=false -ldflags "$(LDFLAGS)" -o "$(LOCAL_FORKS_OUT)" .
+
+test-local-forks:
+	GO="$(GO)" sh scripts/with-local-forks.sh test -race -count=1 ./...
 
 fmt-check:
 	test -z "$$(gofmt -l .)"
@@ -111,6 +121,7 @@ container-image-check: container-context-check
 bench-check:
 	$(PYTHON) -c 'import py_compile, tempfile; cache = tempfile.TemporaryDirectory(); py_compile.compile("test/bench.py", cfile=cache.name + "/bench.pyc", doraise=True); py_compile.compile("test/bulk_relay_bench.py", cfile=cache.name + "/bulk_relay_bench.pyc", doraise=True); py_compile.compile("test/moto-route-watch.py", cfile=cache.name + "/moto-route-watch.pyc", doraise=True)'
 	$(PYTHON) -c 'import py_compile, tempfile; cache = tempfile.TemporaryDirectory(); py_compile.compile("test/http_connect_smoke.py", cfile=cache.name + "/http_connect_smoke.pyc", doraise=True); py_compile.compile("test/connect_route_smoke.py", cfile=cache.name + "/connect_route_smoke.pyc", doraise=True)'
+	$(PYTHON) -B test/bulk_relay_bench_test.py
 	$(PYTHON) -B test/moto_route_watch_test.py
 	$(PYTHON) -B test/http_connect_smoke_test.py
 	$(PYTHON) -B test/connect_route_smoke_test.py

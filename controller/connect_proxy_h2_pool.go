@@ -40,6 +40,7 @@ import (
 	"net/http/httptrace"
 	"slices"
 	"sync"
+	"time"
 
 	xhttp2 "moto/internal/browserhttp2"
 )
@@ -68,6 +69,40 @@ type http2ConnectDialCall struct {
 	done  chan struct{}
 	conn  *xhttp2.ClientConn
 	err   error
+	retry bool // published with err by closing done
+
+	// Only Moto CONNECT requests detach setup from the first stream.
+	cancel context.CancelCauseFunc
+	// Guarded by pool.mu. A zero extendBefore means that the first long
+	// budget has already been accepted. Later arrivals cannot slide it.
+	extendBefore time.Time
+	timer        *time.Timer
+	waiters      int // active setup waiters while dialing
+}
+
+// A short caller must not cap a longer caller's in-flight DNS/TCP/TLS
+// setup. Accept one explicit long budget, including from a late joiner,
+// before the original cap expires. Short waiters arriving in succession
+// must not keep a stalled setup alive. The TLS phase has its own timeout.
+func (call *http2ConnectDialCall) allowLongBudget(waiter *http2SetupWaiter) {
+	if waiter == nil || waiter.deadline.IsZero() || call.extendBefore.IsZero() {
+		return
+	}
+	now := time.Now()
+	remaining := waiter.deadline.Sub(now)
+	if remaining > http2ConnectTLSHandshakeTimeout && now.Before(call.extendBefore) && call.timer.Stop() {
+		call.extendBefore = time.Time{}
+		call.timer.Reset(remaining)
+	}
+}
+
+// A mutable physical timer uses WithCancelCause. Expose its expiration
+// as a timeout to both the handshake counter and the shared waiters.
+func http2PhysicalSetupError(ctx context.Context, err error) error {
+	if errors.Is(err, context.Canceled) && context.Cause(ctx) == context.DeadlineExceeded {
+		return context.DeadlineExceeded
+	}
+	return err
 }
 
 // http2SetupError identifies a failed physical DNS/TCP/TLS setup, not an
@@ -119,8 +154,35 @@ func (pool *http2ConnectConnPool) GetClientConn(request *http.Request, address s
 		call := pool.dialing[address]
 		if call == nil {
 			call = &http2ConnectDialCall{ctx: ctx, group: newRouteFailureGroup(), done: make(chan struct{})}
+			if waiter != nil {
+				// Keep the rule identity but don't discard a live handshake
+				// when the initiating CONNECT loses a Boost race.
+				setup := context.WithoutCancel(ctx)
+				if time.Until(waiter.deadline) > http2ConnectTLSHandshakeTimeout {
+					// This deadline is final. Expose it to net.Dialer so that
+					// multiple resolved addresses can share the budget.
+					bounded, cancel := context.WithDeadline(setup, waiter.deadline)
+					call.ctx, call.cancel = bounded, func(error) { cancel() }
+				} else {
+					// A later long-lived waiter may still extend this setup.
+					call.ctx, call.cancel = context.WithCancelCause(setup)
+					call.extendBefore = time.Now().Add(http2ConnectTLSHandshakeTimeout)
+					call.timer = time.AfterFunc(http2ConnectTLSHandshakeTimeout, func() { call.cancel(context.DeadlineExceeded) })
+				}
+			}
 			pool.dialing[address] = call
 			go pool.dial(call, address)
+		} else if call.cancel != nil && call.waiters == 0 {
+			// The previous cohort left. Its cancellation and failure group
+			// cannot be attributed to this request. Wait for pool cleanup.
+			waiter.waitingForCleanup()
+			pool.mu.Unlock()
+			<-call.done
+			continue
+		}
+		if call.cancel != nil {
+			call.allowLongBudget(waiter)
+			call.waiters++
 		}
 		waiter.waitingOn(call)
 		pool.mu.Unlock()
@@ -128,13 +190,30 @@ func (pool *http2ConnectConnPool) GetClientConn(request *http.Request, address s
 		// The CONNECT manager returns to canceled callers immediately but
 		// retains its cleanup lease until this shared physical dial settles.
 		// Keep x/net's waiting behavior so retirement cannot orphan a dial.
-		<-call.done
+		if call.cancel == nil {
+			<-call.done
+		} else {
+			select {
+			case <-call.done:
+			case <-ctx.Done():
+				pool.mu.Lock()
+				call.waiters--
+				last := call.waiters == 0
+				pool.mu.Unlock()
+				if last {
+					call.cancel(context.Canceled)
+				}
+				<-call.done
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		if call.err != nil {
 			// An independent request may retry a shared dial canceled by its
 			// initiating request. Ordinary dial errors remain errors for every
 			// waiter, and an initiating request never retries its own cancel.
-			if call.ctx != ctx && call.ctx.Err() != nil &&
-				(errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded)) {
+			if call.retry && call.ctx != ctx {
 				// Keep the failed flight until this request actually joins its
 				// replacement or reserves a usable connection. If its own deadline
 				// expires during this retry, it still shared the previous setup.
@@ -165,7 +244,23 @@ func traceHTTP2ConnectGetConn(ctx context.Context, address string) {
 
 func (pool *http2ConnectConnPool) dial(call *http2ConnectDialCall, address string) {
 	call.conn, call.err = pool.newClientConn(call.ctx, address)
+	// Snapshot cancellation before publishing the result. Once done closes,
+	// the initiator can cancel its detached CONNECT context during cleanup
+	// even if the physical dial timed out independently of that context.
+	if call.cancel != nil {
+		// All remaining waiters share the result. A canceled, abandoned
+		// call has no remaining waiters and cannot be joined.
+		call.err = http2PhysicalSetupError(call.ctx, call.err)
+		call.cancel(context.Canceled)
+	} else if call.err != nil {
+		if cause := call.ctx.Err(); cause != nil {
+			call.retry = errors.Is(call.err, cause)
+		}
+	}
 	pool.mu.Lock()
+	if call.timer != nil {
+		call.timer.Stop()
+	}
 	if call.err == nil {
 		_, dead := pool.deadBeforeAdd[call.conn]
 		if dead {
@@ -232,7 +327,15 @@ func (pool *http2ConnectConnPool) newClientConn(ctx context.Context, address str
 
 	connection, countError := wrapHTTP2PingMetricConnection(raw, pool.template.CountError)
 	physical := pool.physicalTransport(config, countError)
+	// NewClientConn synchronously flushes the preface and SETTINGS.
+	// The dial context must also interrupt a blocked write here. Detach
+	// before publishing the connection or canceling the setup context.
+	stopClose := context.AfterFunc(ctx, func() { _ = connection.Close() })
 	client, err := physical.NewClientConn(connection)
+	if !stopClose() {
+		// Cancellation owns the socket even if the write just succeeded.
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		_ = connection.Close()
 	}
