@@ -3,6 +3,7 @@ package controller
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"moto/config"
 	"net"
@@ -109,6 +110,61 @@ func TestReloadPendingAcceptListenerIdentity(t *testing.T) {
 			generation.mu.Unlock()
 			if refs != 0 || !state.admission.idle() || len(server.globalLimit) != 0 {
 				t.Fatalf("removed listener leaked a lease or admission, generation refs = %d", refs)
+			}
+		})
+	}
+}
+
+type pendingReloadAcceptError struct {
+	net.Listener
+	entered chan struct{}
+	result  chan error
+}
+
+func (l *pendingReloadAcceptError) Accept() (net.Conn, error) {
+	close(l.entered)
+	return nil, <-l.result
+}
+
+func TestReloadPendingAcceptError(t *testing.T) {
+	for _, scenario := range []string{"removed", "rebound", "reused", "closed"} {
+		t.Run(scenario, func(t *testing.T) {
+			listener := &pendingReloadAcceptError{entered: make(chan struct{}), result: make(chan error)}
+			state := &listenerState{key: "127.0.0.1:9000", listener: listener, admission: &listenerAdmission{}}
+			server := &Server{
+				serveCtx:       context.Background(),
+				errCh:          make(chan error, 1),
+				listenersByKey: map[string]*listenerState{state.key: state},
+			}
+			server.lifecycleMu.Lock()
+			server.startListenerLocked(state)
+			server.lifecycleMu.Unlock()
+			<-listener.entered
+
+			// Commit the ownership change while the original Accept is pending.
+			server.lifecycleMu.Lock()
+			switch scenario {
+			case "removed":
+				delete(server.listenersByKey, state.key)
+			case "rebound":
+				server.listenersByKey[state.key] = &listenerState{key: state.key, admission: state.admission}
+			case "closed":
+				server.closed = true
+			}
+			server.lifecycleMu.Unlock()
+
+			failure := errors.New("fatal accept failure")
+			listener.result <- failure
+			server.wg.Wait()
+			select {
+			case err := <-server.errCh:
+				if scenario != "reused" || !errors.Is(err, failure) {
+					t.Fatalf("unexpected listener error: %v", err)
+				}
+			default:
+				if scenario == "reused" {
+					t.Fatal("current listener failure was lost")
+				}
 			}
 		})
 	}

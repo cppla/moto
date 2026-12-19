@@ -6,6 +6,7 @@ import (
 	"moto/config"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -315,6 +316,47 @@ func TestRuntimeTryAcquireTrafficDialRecordsSaturationMetrics(t *testing.T) {
 	if state := bulkhead.snapshot(); state.Waiting != 0 {
 		t.Fatalf("runtime tryAcquire created %d waiter(s)", state.Waiting)
 	}
+}
+
+func TestDialBulkheadSkipsCanceledProbeDuringFallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bulkhead := newDialBulkhead(1, 1, trafficDialWaitLimit)
+		holder, _, err := bulkhead.acquire(t.Context(), "probe:443")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer holder.release()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var next <-chan dialBulkheadAcquireResult
+		ctx = context.WithValue(ctx, dialWaitDeadlineKey{}, dialWaitReserve{
+			at: time.Now().Add(75 * time.Millisecond),
+			fallback: func() string {
+				next = acquireDialBulkheadAsync(context.Background(), bulkhead, "next:443")
+				synctest.Wait()
+				cancel()
+				holder.release()
+				// The probe cannot process cancellation until this callback returns.
+				if got := bulkhead.snapshot(); got.Waiting != 0 || got.ActiveByTarget["next:443"] != 1 {
+					t.Errorf("slot was not handed directly to the live waiter: %+v", got)
+				}
+				return ""
+			},
+		})
+		permit, _, err := bulkhead.acquire(ctx, "probe:443")
+		if permit != nil || !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled probe returned permit=%v err=%v", permit, err)
+		}
+		result := receiveDialBulkheadResult(t, next)
+		if result.err != nil || result.permit == nil {
+			t.Fatalf("next waiter returned permit=%v err=%v", result.permit, result.err)
+		}
+		result.permit.release()
+		if got := bulkhead.snapshot(); got.Active != 0 || got.Waiting != 0 || len(got.ActiveByTarget) != 0 {
+			t.Fatalf("capacity leaked: %+v", got)
+		}
+	})
 }
 
 func TestDialBulkheadConcurrentCancellationAndReleaseDoesNotLeak(t *testing.T) {

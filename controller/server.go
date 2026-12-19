@@ -382,13 +382,14 @@ func (s *Server) acceptLoop(ctx context.Context, state *listenerState) error {
 			defer rawConn.Close()
 			assigned := false
 			clientIP := peerIP
+			// Release quota before the generation lease. The lease keeps this
+			// key live until trackRetired's watcher can prune idle admissions.
 			defer func() {
 				if assigned {
 					state.admission.releaseRule(clientIP)
 				} else {
 					state.admission.releasePending()
 				}
-				s.maybeCleanupAdmission(state.key, state.admission)
 			}()
 
 			preparedConn, effectiveIP, proxyErr := prepareInboundProxyProtocol(rawConn, rule, peerIP)
@@ -440,6 +441,13 @@ func (s *Server) startListenerLocked(state *listenerState) {
 	go func() {
 		defer s.wg.Done()
 		if err := s.acceptLoop(s.serveCtx, state); err != nil {
+			// Keep the ownership check and error delivery atomic with reload.
+			// A replacement can have the same address and admission.
+			s.lifecycleMu.Lock()
+			defer s.lifecycleMu.Unlock()
+			if s.closed || s.listenersByKey[state.key] != state {
+				return
+			}
 			select {
 			case s.errCh <- err:
 			default:
@@ -797,35 +805,6 @@ func (s *listenerAdmission) idle() bool {
 	idle := s.active == 0
 	s.mu.Unlock()
 	return idle
-}
-
-func (s *Server) maybeCleanupAdmission(key string, admission *listenerAdmission) {
-	if s == nil || admission == nil {
-		return
-	}
-	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
-	if s.admissionsByKey[key] != admission || !admission.idle() {
-		return
-	}
-	if current := s.current.Load(); current != nil {
-		if _, used := current.bindings[key]; used {
-			return
-		}
-	}
-	s.retiredMu.Lock()
-	defer s.retiredMu.Unlock()
-	for _, generation := range s.retired {
-		select {
-		case <-generation.done:
-			continue
-		default:
-		}
-		if _, used := generation.bindings[key]; used {
-			return
-		}
-	}
-	delete(s.admissionsByKey, key)
 }
 
 func (s *Server) pruneAdmissions() {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"moto/config"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -102,7 +103,7 @@ type unchangedRulePair struct {
 	new *config.Rule
 }
 
-// inheritUnchangedState preserves learned decisions only for rules whose full
+// inheritUnchangedState preserves routing state only for rules whose full
 // serialized configuration is unchanged. Connections already leased from the
 // old generation keep using its independent runtime; copied state contains no
 // sockets, goroutines, in-flight attempts, or half-open ownership.
@@ -167,6 +168,16 @@ func (runtime *routingRuntime) inheritUnchangedState(previous *routingRuntime, o
 	}
 	runtime.health.mu.Unlock()
 	previous.health.mu.RUnlock()
+
+	// Snapshot each cursor just before publication. Connections still using
+	// the old generation can advance its counter independently.
+	for _, pair := range pairs {
+		if value, ok := previous.roundRobin.Load(pair.old); ok {
+			cursor := new(atomic.Uint64)
+			cursor.Store(value.(*atomic.Uint64).Load())
+			runtime.roundRobin.Store(pair.new, cursor)
+		}
+	}
 }
 
 func unchangedRulePairs(oldRules, newRules []*config.Rule) []unchangedRulePair {

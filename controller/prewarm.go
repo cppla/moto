@@ -475,11 +475,20 @@ func (runtime *routingRuntime) outboundDialRouteWithOptions(
 	// pooled socket would make an expired circuit look healthy without testing
 	// the current network path.
 	if rule != nil && rule.Prewarm && prewarmReuseSupported && !snapshot.ProbeRequired {
-		if conn, ok := runtime.prewarm.acquire(addr); ok {
-			if err := ctx.Err(); err != nil {
+		conn, ok := runtime.prewarm.acquire(addr)
+		// Even a miss can spend time closing expired connections. Recheck
+		// before handing out a socket or waiting for fresh dial capacity.
+		err := ctx.Err()
+		if err == nil && rule.HealthCheck != nil && runtime.health.unhealthy(rule, addr) {
+			err = ErrActiveHealthUnhealthy
+		}
+		if err != nil {
+			if ok {
 				_ = conn.Close()
-				return nil, routeAttempt{}, err
 			}
+			return nil, routeAttempt{}, err
+		}
+		if ok {
 			attempt, err := runtime.routes.beginWithProbePolicy(rule, addr, time.Now(), false)
 			if err == nil {
 				if onStart != nil {

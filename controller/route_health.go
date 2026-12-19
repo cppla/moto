@@ -970,6 +970,7 @@ func (registry *routeHealthRegistry) selectTargetSelections(
 	if protocolProbe.target == nil && len(unobserved) == 0 && len(selected) > 1 {
 		bestAddress := selected[0].target.Address
 		var explorer *routeCandidate
+		explorerIndex := -1
 		for i := range observed {
 			candidate := &observed[i]
 			if candidate.target.Address == bestAddress {
@@ -986,24 +987,15 @@ func (registry *routeHealthRegistry) selectTargetSelections(
 			if explorer == nil || candidate.lastAttempt.Before(explorer.lastAttempt) ||
 				(candidate.lastAttempt.Equal(explorer.lastAttempt) && candidate.index < explorer.index) {
 				explorer = candidate
+				explorerIndex = i
 			}
 		}
-		if explorer != nil {
-			explorerIndex := -1
-			for index := 1; index < len(selected); index++ {
-				if selected[index].target.Address == explorer.target.Address {
-					explorerIndex = index
-					break
-				}
-			}
-			if explorerIndex == 1 {
-				// Already the ordinary second-best route: no optional lease needed.
-			} else if explorerIndex > 1 {
-				selected[1], selected[explorerIndex] = selected[explorerIndex], selected[1]
-				selected[1].periodicExplorer = true
-			} else {
-				selected[1] = routeTargetSelection{target: explorer.target, periodicExplorer: true}
-			}
+		if explorerIndex > 1 {
+			// selected is a prefix of observed. Keep the fallbacks in score
+			// order if another request owns the exploration lease.
+			end := min(explorerIndex+1, len(selected))
+			copy(selected[2:end], selected[1:end-1])
+			selected[1] = routeTargetSelection{target: explorer.target, periodicExplorer: true}
 		}
 	}
 	return selected

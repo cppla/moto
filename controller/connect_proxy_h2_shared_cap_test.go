@@ -138,3 +138,55 @@ func TestHTTP2SharedSetupBoundedUnderContinuousArrivals(t *testing.T) {
 		})
 	}
 }
+
+func TestHTTP2SharedSetupArrivalDuringTimeoutCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var dials atomic.Int32
+		expired, finish := make(chan struct{}), make(chan struct{})
+		freshErr := errors.New("fresh dial")
+		manager, start := h2BudgetDialer(t, func(ctx context.Context) (net.Conn, error) {
+			if dials.Add(1) != 1 {
+				return nil, freshErr
+			}
+			<-ctx.Done()
+			close(expired)
+			<-finish
+			return nil, ctx.Err()
+		})
+		defer manager.closeIdle()
+
+		// The owner has no caller deadline and is still waiting when the
+		// physical timer fires. Hold cleanup open while two callers arrive.
+		owner := start(t.Context())
+		<-expired
+		late := start(t.Context())
+		short, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		queued := <-start(short)
+		// Only the owner and the live late caller should keep a lease.
+		// The canceled caller never joined the physical dial.
+		synctest.Wait()
+		manager.mu.Lock()
+		active := manager.active[http2ConnectTransportKey{address: "shared.example:443"}]
+		manager.mu.Unlock()
+		if active != 2 {
+			t.Errorf("active leases during cleanup = %d, want 2", active)
+		}
+		if dials.Load() != 1 {
+			t.Error("replacement dial started before cleanup")
+		}
+		close(finish)
+
+		first, next := <-owner, <-late
+		var old, fresh *http2SetupError
+		if !errors.Is(queued.err, context.DeadlineExceeded) || !errors.Is(queued.err, errConnectProxyProtocolCapacity) || errors.As(queued.err, &old) {
+			t.Errorf("queue timeout got %v, want local capacity without a setup group", queued.err)
+		}
+		if !errors.Is(first.err, context.DeadlineExceeded) || !errors.As(first.err, &old) || old.group == nil {
+			t.Fatalf("owner got %v, want a physical setup timeout", first.err)
+		}
+		if !errors.Is(next.err, freshErr) || !errors.As(next.err, &fresh) || fresh.group == nil || fresh.group == old.group || dials.Load() != 2 {
+			t.Fatalf("late caller got %v after %d dials, want a fresh setup and group", next.err, dials.Load())
+		}
+	})
+}

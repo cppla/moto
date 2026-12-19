@@ -82,6 +82,7 @@ func isDialTargetBulkheadSaturation(err error) bool {
 type dialBulkheadWaiter struct {
 	target  string
 	ready   chan struct{}
+	done    <-chan struct{}
 	element *list.Element
 	granted bool
 }
@@ -187,7 +188,7 @@ func (bulkhead *dialBulkhead) acquire(ctx context.Context, target string) (*dial
 		}
 		return permit, time.Since(started), nil
 	}
-	waiter := &dialBulkheadWaiter{target: target, ready: make(chan struct{})}
+	waiter := &dialBulkheadWaiter{target: target, ready: make(chan struct{}), done: ctx.Done()}
 	waiter.element = bulkhead.waiters.PushBack(waiter)
 	bulkhead.waiting++
 	waitLimit := bulkhead.waitLimit
@@ -226,7 +227,7 @@ func (bulkhead *dialBulkhead) acquire(ctx context.Context, target string) (*dial
 				return nil, time.Since(started), &dialBulkheadError{target: target, cause: err}
 			}
 			return &dialPermit{bulkhead: bulkhead, target: target}, time.Since(started), nil
-		case <-ctx.Done():
+		case <-waiter.done:
 			bulkhead.cancelWaiter(waiter)
 			return nil, time.Since(started), &dialBulkheadError{target: target, cause: ctx.Err()}
 		case <-timer.C:
@@ -343,6 +344,13 @@ func (bulkhead *dialBulkhead) grantWaitersLocked() {
 		bulkhead.waiters.Remove(element)
 		waiter.element = nil
 		bulkhead.waiting--
+		// A canceled probe may still be checking its fallback outside the lock.
+		select {
+		case <-waiter.done:
+			element = next
+			continue
+		default:
+		}
 		bulkhead.active++
 		bulkhead.activeByTarget[waiter.target]++
 		waiter.granted = true

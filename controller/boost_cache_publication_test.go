@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -72,7 +73,12 @@ func newBoostPublicationFixture(t *testing.T) *boostPublicationFixture {
 		}
 		fixture.mu.Unlock()
 		done := make(chan struct{})
-		go func() { fixture.handlers.Wait(); close(done) }()
+		go func() {
+			fixture.handlers.Wait()
+			// A losing dial can still report metrics after the handler exits.
+			fixture.runtime.boost.candidates.Wait()
+			close(done)
+		}()
 		select {
 		case <-done:
 		case <-time.After(2 * time.Second):
@@ -301,4 +307,88 @@ func TestLazyBoostRefreshCannotReplaceNewWinner(t *testing.T) {
 			requireNoBoostWinnerDecisions(t, runtime)
 		})
 	}
+}
+
+func TestLazyBoostRefreshClosesWinnerBeforeLoserExits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newRoutingRuntime()
+		defer r.stopBackground()
+		const primary = "primary.example:443"
+		rule := boostTestRule(t.Name(), "127.0.0.1:19903", primary, "other.example:443")
+		key := boostRuleKey(rule)
+		winner := &boostTrackingConn{Conn: &relayEOFConn{}}
+		loserStarted, releaseLoser := make(chan struct{}), make(chan struct{})
+		go r.lazyRevalidateWithDial(t.Context(), rule, key, func(ctx context.Context, addr string) (net.Conn, error) {
+			if addr == primary {
+				<-loserStarted
+				return winner, nil
+			}
+			close(loserStarted)
+			<-ctx.Done()
+			<-releaseLoser
+			return nil, ctx.Err()
+		})
+
+		// The losing dial is blocked after cancellation. Only publication
+		// should still depend on its return.
+		synctest.Wait()
+		if got := winner.closes.Load(); got != 1 {
+			t.Errorf("winner closed %d times while loser blocked, want once", got)
+		}
+		if _, ok := cachedBoostRawEntry(r, key); ok {
+			t.Error("published winner before losing dial returned")
+		}
+		close(releaseLoser)
+		synctest.Wait()
+		if entry, ok := cachedBoostRawEntry(r, key); !ok || entry.addr != primary {
+			t.Errorf("missing winner after cleanup: %+v", entry)
+		}
+		if got := winner.closes.Load(); got != 1 {
+			t.Errorf("winner closed %d times after cleanup, want once", got)
+		}
+		requireNoBoostWinnerDecisions(t, r)
+	})
+}
+
+func TestFreshBoostConnectOnlySecondRouteAvailableDuringExploration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newBoostPublicationFixture(t)
+		f.reversed.Store(true) // Only the second target can establish a tunnel.
+		for _, addr := range []string{"third.example:443", "stale.example:443"} {
+			f.rule.Targets = append(f.rule.Targets, &config.Target{
+				Address:      addr,
+				ConnectProxy: &config.ConnectProxyConfig{Protocols: []string{config.ConnectProxyH2}},
+			})
+		}
+
+		now := time.Now()
+		stale := f.rule.Targets[3]
+		for i, target := range f.rule.Targets {
+			at := now
+			if target == stale {
+				at = now.Add(-routeExplorationAfter - time.Second)
+			}
+			attempt, err := f.runtime.routes.begin(f.rule, target.Address, at)
+			if err != nil {
+				t.Fatal(err)
+			}
+			routeObserve(attempt, time.Duration(i+1)*10*time.Millisecond, nil, at)
+		}
+		// A sibling has reserved the stale route but is still awaiting admission.
+		lease, ok := f.runtime.routes.claimExploration(f.rule, stale, now)
+		if !ok {
+			t.Fatal("could not reserve the periodic explorer")
+		}
+		defer f.runtime.routes.releaseExploration(lease)
+
+		client, _, _ := f.start(false)
+		if status := readBoostPublicationReply(t, client); status != http.StatusOK {
+			t.Fatalf("CONNECT status=%d, want 200 via the only working second route", status)
+		}
+		proveBoostPublicationRelay(t, client, f.peer(t))
+		winner, ok := f.runtime.loadBoostWinnerToken(boostRuleKey(f.rule))
+		if !ok || winner.addr != f.rule.Targets[1].Address {
+			t.Fatalf("cached winner=%+v exists=%t, want the second route", winner, ok)
+		}
+	})
 }

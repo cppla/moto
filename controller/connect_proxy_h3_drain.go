@@ -138,12 +138,16 @@ func (manager *http3ConnectManager) prepareHTTP3ForcedDrainLocked(
 		startedAt:      now,
 		lastPayload:    payload,
 		lastProgressAt: lastProgressAt,
-		tunnels:        make(map[*http3TunnelStats]*http3ForcedDrainTunnelState, len(slot.tunnels)),
 		fastFailRules:  make(map[string]struct{}),
 	}
 	monitor.allowFastFailRulesLocked(fastFailRules)
-	for tunnel := range slot.tunnels {
-		monitor.tunnels[tunnel] = newHTTP3ForcedDrainTunnelState(tunnel, now)
+	// Connection errors only use connection-wide progress. A per-stream
+	// snapshot would retain closed tunnels until the last sibling drains.
+	if monitor.reason != http3DegradationReasonConnectionError {
+		monitor.tunnels = make(map[*http3TunnelStats]*http3ForcedDrainTunnelState, len(slot.tunnels))
+		for tunnel := range slot.tunnels {
+			monitor.tunnels[tunnel] = newHTTP3ForcedDrainTunnelState(tunnel, now)
+		}
 	}
 	slot.forcedDrainArmed = true
 	slot.forcedDrainConnID = slot.connectionID
@@ -353,6 +357,17 @@ func (manager *http3ConnectManager) http3ForcedDrainStillActive(monitor *http3Fo
 		monitor.slot.connectionID == monitor.connectionID && monitor.slot.active > 0
 }
 
+// Sample the live set under manager.mu. A tunnel can be unregistered
+// while its last Read is still returning, before the next monitor tick.
+func (result *http3ForcedDrainResult) sampleBlockedTunnelsLocked(slot *http3ConnectTransportSlot, now time.Time) {
+	tunnels := make([]*http3TunnelStats, 0, len(slot.tunnels))
+	for tunnel := range slot.tunnels {
+		tunnels = append(tunnels, tunnel)
+	}
+	result.oldestBlocked, _ = http3BlockedWriteDurations(now, tunnels)
+	result.blockedReads, result.oldestReadBlocked, _ = http3BlockedReadDemand(now, tunnels)
+}
+
 // checkHTTP3ForcedDrainAt first selects severe-loss streams whose own Write and
 // payload progress have both stalled for 12 seconds across consecutive samples.
 // The cancellation hooks run only after manager.mu is released. The existing
@@ -390,20 +405,8 @@ func (manager *http3ConnectManager) checkHTTP3ForcedDrainAt(
 	}
 	result.activeTunnels = slot.active
 	result.blockedWrites = int(slot.pendingWrites.Load())
-	tunnels := make([]*http3TunnelStats, 0, len(slot.tunnels))
-	for tunnel := range slot.tunnels {
-		tunnels = append(tunnels, tunnel)
-	}
-	result.oldestBlocked, _ = http3BlockedWriteDurations(now, tunnels)
-	for tunnel := range monitor.tunnels {
-		blockedFor, blocked := http3TunnelReadBlockedFor(tunnel, now)
-		if !blocked {
-			continue
-		}
-		result.blockedReads++
-		if blockedFor > result.oldestReadBlocked {
-			result.oldestReadBlocked = blockedFor
-		}
+	if monitor.reason != http3DegradationReasonConnectionError {
+		result.sampleBlockedTunnelsLocked(slot, now)
 	}
 	result.stalledFor = now.Sub(monitor.lastProgressAt)
 	result.drainingFor = now.Sub(monitor.startedAt)
@@ -538,6 +541,10 @@ func (manager *http3ConnectManager) checkHTTP3ForcedDrainAt(
 		return result
 	}
 
+	if monitor.reason == http3DegradationReasonConnectionError {
+		// Only the close log needs stream diagnostics, after the scope check.
+		result.sampleBlockedTunnelsLocked(slot, now)
+	}
 	slot.lifecycle = http3TransportFailed
 	manager.removeSlotLocked(monitor.key, slot)
 	manager.recordHTTP3RotationEventLocked(monitor.key, string(monitor.reason), "forced_drain_closed")

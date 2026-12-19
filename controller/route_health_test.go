@@ -510,18 +510,17 @@ func TestSelectRouteTargetsFullCandidateListRotatesEveryNonBestRoute(t *testing.
 		observeRoute(t, rule, target.Address, latencies[target.Address], nil, initialAttempt)
 	}
 
-	for step, expectedExplorer := range []string{"second:1", "third:1", "fourth:1", "second:1"} {
+	for step, want := range [][]string{
+		{"best:1", "second:1", "third:1", "fourth:1"},
+		{"best:1", "third:1", "second:1", "fourth:1"},
+		{"best:1", "fourth:1", "second:1", "third:1"},
+		{"best:1", "second:1", "third:1", "fourth:1"},
+	} {
 		selectionTime := now.Add(time.Duration(step) * routeExplorationAfter)
-		selected := selectRouteTargets(rule, len(rule.Targets), selectionTime)
-		addresses := make([]string, 0, len(selected))
-		for _, target := range selected {
-			addresses = append(addresses, target.Address)
+		for limit := 2; limit <= len(rule.Targets); limit++ {
+			assertRouteAddresses(t, selectRouteTargets(rule, limit, selectionTime), want[:limit]...)
 		}
-		if len(selected) != len(rule.Targets) ||
-			selected[0].Address != "best:1" || selected[1].Address != expectedExplorer {
-			t.Fatalf("selection %d = %v, want best plus %s", step, addresses, expectedExplorer)
-		}
-		observeRoute(t, rule, expectedExplorer, latencies[expectedExplorer], nil, selectionTime)
+		observeRoute(t, rule, want[1], latencies[want[1]], nil, selectionTime)
 	}
 }
 

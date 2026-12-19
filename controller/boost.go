@@ -577,7 +577,9 @@ func (runtime *routingRuntime) raceCachedBoostTargetWithDial(
 					err = prepareErr
 				}
 			}
-			runtime.routes.releaseProtocolProbe(rule, targetByAddress(rule, addr), probe)
+			if probe.token != 0 {
+				runtime.routes.releaseProtocolProbe(rule, targetByAddress(rule, addr), probe)
+			}
 			runtime.routes.releaseExploration(exploration)
 			// A rejected hedge is still observable when the primary has won.
 			if delayed && addr != cachedAddr && errors.Is(err, errDialBulkheadSaturated) {
@@ -1196,11 +1198,15 @@ func (runtime *routingRuntime) lazyRevalidateWithDial(parent context.Context, ru
 	winner, err := runtime.raceBoostTargetsTracked(
 		ctx, rule, dial, prepare, runtime.acquireBoostMaintenanceDial, routeRecoveryLease{}, &workers,
 	)
+	// A refresh only needs the address. Release the probe connection
+	// before waiting for canceled dials that may be slow to return.
+	if winner.conn != nil {
+		_ = winner.conn.Close()
+	}
 	workers.Wait()
 	if err != nil {
 		return
 	}
-	defer winner.conn.Close()
 	if ctx.Err() != nil || runtime.publishBoostWinnerDecision(decision, winner.addr).generation == 0 {
 		return
 	}
@@ -1262,9 +1268,11 @@ func (runtime *routingRuntime) boostRecoveryFallback(rule *config.Rule, recoveri
 func (runtime *routingRuntime) boostRecoveryPolicy(
 	rule *config.Rule,
 	now time.Time,
-) (map[string]struct{}, map[string]time.Duration, bool) {
+) (map[string]struct{}, map[string]*config.Target, bool) {
 	excluded := make(map[string]struct{}, len(rule.Targets))
-	penalties := make(map[string]time.Duration, len(rule.Targets))
+	// Keep the first eligible target for each positive penalty. An absent
+	// address needs no protocol probe, including when every penalty is zero.
+	var penalized map[string]*config.Target
 	seen := make(map[string]struct{}, len(rule.Targets))
 	hasUnpenalized := false
 	for _, target := range rule.Targets {
@@ -1283,13 +1291,16 @@ func (runtime *routingRuntime) boostRecoveryPolicy(
 		if snapshot.CircuitOpen && !snapshot.ProbeRequired {
 			continue
 		}
-		penalty := runtime.routes.protocolPenalty(rule, target, now)
-		penalties[target.Address] = penalty
-		if penalty == 0 {
+		if runtime.routes.protocolPenalty(rule, target, now) == 0 {
 			hasUnpenalized = true
+			continue
 		}
+		if penalized == nil {
+			penalized = make(map[string]*config.Target, len(rule.Targets))
+		}
+		penalized[target.Address] = target
 	}
-	return excluded, penalties, hasUnpenalized
+	return excluded, penalized, hasUnpenalized
 }
 
 func targetUsesOnlyHTTP3(target *config.Target) bool {
@@ -1332,7 +1343,7 @@ func (runtime *routingRuntime) claimBoostRecoveryProbeBeforeSelection(rule *conf
 	if beforeSelection != nil {
 		beforeSelection()
 	}
-	excluded, penalties, hasUnpenalized := runtime.boostRecoveryPolicy(rule, now)
+	excluded, penalized, hasUnpenalized := runtime.boostRecoveryPolicy(rule, now)
 	protocolRecoveryDue := runtime.connectProxy != nil && runtime.connectProxy.h3RuleBreaker != nil &&
 		runtime.connectProxy.h3RuleBreaker.recoveryProbeDue(rule.Name, now)
 	if protocolRecoveryDue {
@@ -1347,9 +1358,8 @@ func (runtime *routingRuntime) claimBoostRecoveryProbeBeforeSelection(rule *conf
 		}
 	}
 	if hasUnpenalized {
-		for address, penalty := range penalties {
-			target := targetByAddress(rule, address)
-			if penalty > 0 && (!targetUsesOnlyHTTP3(target) || runtime.http3OnlyRecoveryRestricted(rule, target, now)) {
+		for address, target := range penalized {
+			if !targetUsesOnlyHTTP3(target) || runtime.http3OnlyRecoveryRestricted(rule, target, now) {
 				excluded[address] = struct{}{}
 			}
 		}
@@ -1358,8 +1368,8 @@ func (runtime *routingRuntime) claimBoostRecoveryProbeBeforeSelection(rule *conf
 	if !claimed {
 		return routeRecoveryLease{}
 	}
-	target := targetByAddress(rule, recovery.address)
-	if target == nil || penalties[recovery.address] <= 0 {
+	target := penalized[recovery.address]
+	if target == nil {
 		return recovery
 	}
 	if probe, probeClaimed := runtime.routes.claimProtocolProbe(rule, target, now); probeClaimed {
@@ -1388,7 +1398,9 @@ func (runtime *routingRuntime) releaseBoostRecoveryProbe(rule *config.Rule, reco
 	if runtime == nil || runtime.routes == nil {
 		return
 	}
-	runtime.routes.releaseProtocolProbe(rule, targetByAddress(rule, recovery.address), recovery.protocolProbe)
+	if recovery.protocolProbe.token != 0 {
+		runtime.routes.releaseProtocolProbe(rule, targetByAddress(rule, recovery.address), recovery.protocolProbe)
+	}
 	runtime.routes.releaseRecoveryProbe(recovery)
 }
 

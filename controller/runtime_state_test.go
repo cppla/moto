@@ -58,6 +58,39 @@ func TestRoutingRuntimeIsolation(t *testing.T) {
 	}
 }
 
+func TestReloadCopiesOnlyUnchangedRoundRobinCursors(t *testing.T) {
+	previous, current := newRoutingRuntime(), newRoutingRuntime()
+	defer previous.stopBackground()
+	defer current.stopBackground()
+
+	newRule := func(name, listen string) *config.Rule {
+		rule := reloadRule(name, listen, "first.example:443")
+		rule.Mode = config.ModeRoundRobin
+		rule.Targets = append(rule.Targets, &config.Target{Address: "second.example:443"})
+		return rule
+	}
+	kept := newRule("kept", "127.0.0.1:19001")
+	changed := newRule("changed", "127.0.0.1:19002")
+	nextKept, nextChanged := *kept, *changed
+	nextChanged.Timeout++
+
+	check := func(runtime *routingRuntime, rule *config.Rule, want int) {
+		t.Helper()
+		if got, ok := runtime.nextRoundRobinIndex(rule); !ok || got != want {
+			t.Fatalf("%s index = %d, %t; want %d, true", rule.Name, got, ok, want)
+		}
+	}
+	check(previous, kept, 0)
+	check(previous, changed, 0)
+	current.inheritUnchangedState(previous, []*config.Rule{kept, changed}, []*config.Rule{&nextChanged, &nextKept})
+
+	// A late selection in the draining generation must not move the new cursor.
+	check(previous, kept, 1)
+	check(current, &nextKept, 1)
+	check(current, &nextChanged, 0)
+	check(current, &nextKept, 0)
+}
+
 func TestBoostWinnerGenerationPreventsStaleEviction(t *testing.T) {
 	runtime := newRoutingRuntime()
 	key := "boost-generation"

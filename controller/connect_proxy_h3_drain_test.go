@@ -122,6 +122,60 @@ func TestHTTP3ConnectionErrorForcesCloseAfterNoProgressBound(t *testing.T) {
 	}
 }
 
+func TestHTTP3ConnectionErrorDrainSamplesLiveTunnelsOnlyAtClose(t *testing.T) {
+	manager := newHTTP3RotationTestManager(t)
+	key := http3ConnectTransportKey{address: "proxy.example:443"}
+	started := time.Unix(100000, 0)
+	slot := &http3ConnectTransportSlot{
+		lifecycle: http3TransportDraining, rotationReason: http3DegradationReasonConnectionError,
+		connectionID: 1, active: 2, // One published tunnel and one CONNECT in flight.
+	}
+	manager.transports[key] = []*http3ConnectTransportSlot{slot}
+	old := manager.registerHTTP3Tunnel(&http3TunnelStats{slot: slot, ruleName: "mixed"})
+	old.pendingReads.Store(1)
+	old.readStarted.Store(started.UnixNano())
+	old.pending.Store(1)
+	old.writeStarted.Store(started.UnixNano())
+	slot.pendingWrites.Store(1)
+	manager.mu.Lock()
+	monitor := manager.prepareHTTP3ForcedDrainLocked(key, slot, started, []string{"mixed"})
+	manager.mu.Unlock()
+	if monitor == nil {
+		t.Fatal("connection error did not arm a drain monitor")
+	}
+
+	progress := started.Add(http3ForcedDrainStallTimeout)
+	slot.payloadRead.Add(1)
+	result := manager.checkHTTP3ForcedDrainAt(monitor, progress)
+	if result.closed || result.stalledFor != 0 || result.oldestBlocked != 0 || result.blockedReads != 0 {
+		t.Errorf("progressing connection sampled stream diagnostics or closed: %+v", result)
+	}
+	old.finishWrite(0)
+	manager.unregisterHTTP3Tunnel(slot, old)
+	manager.releaseTransport(key, slot)
+	if _, retained := monitor.tunnels[old]; retained {
+		t.Error("connection drain retained an unregistered tunnel")
+	}
+	deadline := progress.Add(http3ForcedDrainStallTimeout)
+	if result := manager.checkHTTP3ForcedDrainAt(monitor, deadline); result.closed {
+		t.Fatal("rule-scoped drain closed an unpublished CONNECT")
+	}
+
+	late := manager.registerHTTP3Tunnel(&http3TunnelStats{slot: slot, ruleName: "mixed"})
+	defer manager.unregisterHTTP3Tunnel(slot, late)
+	late.pendingReads.Store(1)
+	late.readStarted.Store(deadline.UnixNano())
+	late.pending.Store(1)
+	late.writeStarted.Store(deadline.UnixNano())
+	slot.pendingWrites.Store(1)
+	defer late.finishWrite(0)
+	result = manager.checkHTTP3ForcedDrainAt(monitor, deadline.Add(time.Second))
+	if !result.closed || result.blockedReads != 1 || result.oldestReadBlocked != time.Second ||
+		result.blockedWrites != 1 || result.oldestBlocked != time.Second {
+		t.Fatalf("close diagnostics should reflect only the live tunnel: %+v", result)
+	}
+}
+
 func TestHTTP3UDPBlackholeUsesEightSecondStreamFastFailBound(t *testing.T) {
 	var canceled atomic.Int64
 	manager, key, slot, tunnel, monitor, release := prepareHTTP3StreamFastFailTest(
@@ -1086,4 +1140,62 @@ func prepareHTTP3ForcedDrainTest(
 		t.Fatalf("reason %s did not create forced-drain monitor", reason)
 	}
 	return manager, key, slot, monitor, release
+}
+
+// A canceled reader may be descheduled between its stream closing and
+// finishRead. It must not supply evidence of a stalled live sibling.
+type pausedDrainReader struct {
+	entered chan struct{}
+	resume  chan struct{}
+}
+
+func (r *pausedDrainReader) Read([]byte) (int, error) {
+	close(r.entered)
+	<-r.resume
+	return 0, io.EOF
+}
+
+func (r *pausedDrainReader) Close() error { return nil }
+
+func TestHTTP3UDPBlackholeIgnoresUnregisteredRead(t *testing.T) {
+	manager := newHTTP3RotationTestManager(t)
+	key := http3ConnectTransportKey{address: "proxy.example:443"}
+	slot := &http3ConnectTransportSlot{
+		lifecycle: http3TransportDraining, rotationReason: http3DegradationReasonUDPBlackhole,
+		connectionID: 1, active: 2,
+	}
+	manager.transports[key] = []*http3ConnectTransportSlot{slot}
+	idle := manager.registerHTTP3Tunnel(&http3TunnelStats{slot: slot})
+	defer manager.releaseTransport(key, slot)
+	defer manager.unregisterHTTP3Tunnel(slot, idle)
+	reader := &pausedDrainReader{entered: make(chan struct{}), resume: make(chan struct{})}
+	stats := manager.registerHTTP3Tunnel(&http3TunnelStats{slot: slot})
+	conn := &http3TunnelConn{reader: reader, stats: stats, release: func() {
+		manager.unregisterHTTP3Tunnel(slot, stats)
+		manager.releaseTransport(key, slot)
+	}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = conn.Read(make([]byte, 1))
+	}()
+	<-reader.entered
+	defer func() {
+		close(reader.resume)
+		<-done
+	}()
+	started := time.Now()
+	manager.mu.Lock()
+	monitor := manager.prepareHTTP3ForcedDrainLocked(key, slot, started, nil)
+	manager.mu.Unlock()
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if monitor == nil || slot.active != 1 || len(slot.tunnels) != 1 || stats.pendingReads.Load() != 1 {
+		t.Fatal("expected only the idle sibling to remain registered while the old read returns")
+	}
+	result := manager.checkHTTP3ForcedDrainAt(monitor, started.Add(http3ForcedDrainStallTimeout))
+	if result.closed || result.blockedReads != 0 || !manager.http3ForcedDrainStillActive(monitor) {
+		t.Fatalf("unregistered read affected idle sibling: %+v", result)
+	}
 }

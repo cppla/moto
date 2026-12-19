@@ -6,6 +6,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"moto/config"
 )
 
 // The pool closes expired entries outside its mutex, after choosing a live
@@ -24,7 +26,7 @@ func TestPrewarmRecoveryDuringCheckout(t *testing.T) {
 	if !prewarmReuseSupported {
 		t.Skip("safe prewarm reuse is disabled on this platform")
 	}
-	for _, name := range []string{"healthy", "cooling", "owned", "due", "saturated"} {
+	for _, name := range []string{"healthy", "unhealthy", "unhealthy_miss", "cooling", "owned", "due", "saturated"} {
 		t.Run(name, func(t *testing.T) {
 			listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 			if err != nil {
@@ -50,8 +52,11 @@ func TestPrewarmRecoveryDuringCheckout(t *testing.T) {
 			defer runtime.stopBackground()
 			rule := routeHealthTestRule(addr)
 			rule.Prewarm = true
+			if name == "unhealthy" || name == "unhealthy_miss" {
+				rule.HealthCheck = &config.HealthCheckConfig{FailureThreshold: 1, SuccessThreshold: 1}
+			}
 			runtime.trafficDials = newDialBulkhead(1, 1, 0)
-			if name == "saturated" {
+			if name == "saturated" || name == "unhealthy_miss" {
 				permit, _, err := runtime.trafficDials.tryAcquire(t.Context(), addr)
 				if err != nil {
 					t.Fatal(err)
@@ -70,6 +75,10 @@ func TestPrewarmRecoveryDuringCheckout(t *testing.T) {
 				if name == "healthy" {
 					return
 				}
+				if name == "unhealthy" || name == "unhealthy_miss" {
+					runtime.health.observe(activeHealthKey{rule: rule, address: addr}, *rule.HealthCheck, false)
+					return
+				}
 				failedAt := time.Now()
 				if name != "cooling" {
 					// Simulate a pause longer than the cooldown without sleeping.
@@ -84,9 +93,12 @@ func TestPrewarmRecoveryDuringCheckout(t *testing.T) {
 					}
 				}
 			}}
-			pool.idle = []idlePrewarmConn{
-				{conn: hook, idleSince: time.Now().Add(-prewarmIdleTTL - time.Second)},
-				{conn: pooled, idleSince: time.Now()},
+			pool.idle = []idlePrewarmConn{{conn: hook, idleSince: time.Now().Add(-prewarmIdleTTL - time.Second)}}
+			// A miss closes the last expired entry. A saturated dial queue
+			// must not mask the resulting health failure or delay fallback.
+			hasLiveEntry := name != "unhealthy_miss"
+			if hasLiveEntry {
+				pool.idle = append(pool.idle, idlePrewarmConn{conn: pooled, idleSince: time.Now()})
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
@@ -108,6 +120,10 @@ func TestPrewarmRecoveryDuringCheckout(t *testing.T) {
 			case "healthy":
 				if err != nil || conn != pooled || !attempt.valid || starts != 1 {
 					t.Fatalf("healthy checkout: reused=%v valid=%v starts=%d err=%v", conn == pooled, attempt.valid, starts, err)
+				}
+			case "unhealthy", "unhealthy_miss":
+				if !errors.Is(err, ErrActiveHealthUnhealthy) || conn != nil || attempt.valid || starts != 0 || !after.LastAttempt.IsZero() {
+					t.Fatalf("unhealthy checkout: conn=%v valid=%v starts=%d state=%+v err=%v", conn, attempt.valid, starts, after, err)
 				}
 			case "due":
 				if err != nil || conn == nil || conn == pooled || !attempt.valid || starts != 1 || after.CircuitOpen || after.LastRecovery.IsZero() {
@@ -137,7 +153,7 @@ func TestPrewarmRecoveryDuringCheckout(t *testing.T) {
 					t.Fatalf("blocked fresh probe must remain eligible: starts=%d state=%+v err=%v", starts, after, err)
 				}
 			}
-			if name != "healthy" && !errors.Is(pooled.SetDeadline(time.Time{}), net.ErrClosed) {
+			if hasLiveEntry && name != "healthy" && !errors.Is(pooled.SetDeadline(time.Time{}), net.ErrClosed) {
 				t.Error("stale pooled connection was not closed")
 			}
 		})

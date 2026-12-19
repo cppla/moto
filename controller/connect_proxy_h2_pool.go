@@ -172,13 +172,19 @@ func (pool *http2ConnectConnPool) GetClientConn(request *http.Request, address s
 			}
 			pool.dialing[address] = call
 			go pool.dial(call, address)
-		} else if call.cancel != nil && call.waiters == 0 {
-			// The previous cohort left. Its cancellation and failure group
-			// cannot be attributed to this request. Wait for pool cleanup.
+		} else if call.cancel != nil && (call.waiters == 0 || context.Cause(call.ctx) == context.DeadlineExceeded) {
+			// A physical timeout can leave live waiters while the dial unwinds.
+			// As with an abandoned dial, new callers must not share its failure.
 			waiter.waitingForCleanup()
 			pool.mu.Unlock()
-			<-call.done
-			continue
+			// This request did not join the dial. The original waiters
+			// retain its lease until cleanup has finished.
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-call.done:
+				continue
+			}
 		}
 		if call.cancel != nil {
 			call.allowLongBudget(waiter)

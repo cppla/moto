@@ -1000,6 +1000,7 @@ func TestConcurrentFreshBoostUsesOnePeriodicExplorerWithoutWaiting(t *testing.T)
 		"127.0.0.1:18118",
 		"best.example:443",
 		"second.example:443",
+		"third.example:443",
 		"stale.example:443",
 	)
 	rule.Protocol = config.ProtocolSOCKS5
@@ -1012,6 +1013,7 @@ func TestConcurrentFreshBoostUsesOnePeriodicExplorerWithoutWaiting(t *testing.T)
 	}{
 		{address: "best.example:443", latency: 10 * time.Millisecond, at: now},
 		{address: "second.example:443", latency: 20 * time.Millisecond, at: now},
+		{address: "third.example:443", latency: 30 * time.Millisecond, at: now},
 		{
 			address: "stale.example:443",
 			latency: 40 * time.Millisecond,
