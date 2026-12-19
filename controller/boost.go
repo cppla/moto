@@ -557,10 +557,16 @@ func (runtime *routingRuntime) raceCachedBoostTargetWithDial(
 		exploration routeExplorationLease,
 	) {
 		active++
+		// Capture the cached route's failure before starting the goroutine.
+		// Delayed hedges must leave the endpoint's failover retry available.
+		required := primaryFailed && !outcome.cachedFailureNeutral && !delayed && config.IsConnectProtocol(rule.Protocol)
 		runtime.boost.candidates.Add(1)
 		go func() {
 			defer runtime.boost.candidates.Done()
 			dialCtx := withRouteProtocolProbeLease(raceCtx, probe)
+			if required {
+				dialCtx = context.WithValue(dialCtx, cachedBoostFailoverKey{}, true)
+			}
 			options := boostRouteDialOptions{tryOnly: tryOnly}
 			if primary {
 				options.onStart = onPrimaryStart
@@ -994,7 +1000,7 @@ func (runtime *routingRuntime) raceBoostTargetsTracked(
 						finish(dialResult{addr: addr, err: ErrActiveHealthUnhealthy})
 						return
 					}
-					if candidate.recoveryProbe && candidate.protocolProbe.token != 0 &&
+					if candidate.protocolProbe.token != 0 &&
 						runtime.http3OnlyRecoveryRestricted(rule, target, time.Now()) {
 						// A rule-level H2 cooldown/probation may have started while
 						// this target waited for local capacity. Its old canary lease

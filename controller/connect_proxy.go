@@ -35,6 +35,7 @@ type connectProxyDialFunc func(context.Context, *config.Target, string) (net.Con
 
 type connectProxyRuleContextKey struct{}
 type http3ManagedProbeContextKey struct{}
+type cachedBoostFailoverKey struct{}
 
 type http3FallbackCause uint8
 
@@ -104,6 +105,15 @@ type connectProxyManager struct {
 	maintenanceClosed      bool
 }
 
+// http3PendingRetry bounds H3 suppression while overlapping H2 results
+// are inconclusive. These fields belong to a single endpoint epoch.
+type http3PendingRetry struct {
+	next         time.Time
+	canceled     bool
+	retried      bool
+	failoverUsed bool
+}
+
 type http3FallbackState struct {
 	epoch           uint64
 	failures        int
@@ -115,6 +125,7 @@ type http3FallbackState struct {
 	fallbackReady   bool
 	pendingCause    http3FallbackCause
 	cooldownCause   http3FallbackCause
+	pendingRetry    http3PendingRetry
 
 	degradationStrikes  int
 	lastDegradation     time.Time
@@ -421,7 +432,7 @@ func protocolAppearsAfter(protocols []string, index int, want string) bool {
 	return false
 }
 
-func (manager *connectProxyManager) beginHTTP3Attempt(_ context.Context, target *config.Target) (token uint64, managedProbe, allowed bool) {
+func (manager *connectProxyManager) beginHTTP3Attempt(ctx context.Context, target *config.Target) (token uint64, managedProbe, allowed bool) {
 	if manager == nil || target == nil || target.ConnectProxy == nil {
 		return 0, false, false
 	}
@@ -439,10 +450,17 @@ func (manager *connectProxyManager) beginHTTP3Attempt(_ context.Context, target 
 		return token, false, true
 	}
 	if state.pending {
+		if state.admitPendingRetryLocked(ctx, now, manager.http3Cooldown(1)) {
+			// Keep the epoch so a late H2 success still counts if H3 fails.
+			state.h3InFlight++
+			token, managedProbe = state.epoch, state.failures > 0
+			manager.h3FallbackMu.Unlock()
+			return token, managedProbe, true
+		}
 		// This request will skip H3 and try H2. Keep the pending epoch
 		// alive until that fallback finishes; a successful sibling can
 		// then commit cooldown even if the original fallback fails first.
-		state.fallbackPending++
+		manager.addHTTP3FallbackLocked(state)
 		token = state.epoch
 		manager.h3FallbackMu.Unlock()
 		return token, false, false
@@ -450,7 +468,7 @@ func (manager *connectProxyManager) beginHTTP3Attempt(_ context.Context, target 
 	if state.failures == 0 && state.degradationActive && state.degradationStrikes >= 2 &&
 		!state.degradationRetryAt.IsZero() && !now.Before(state.degradationRetryAt) {
 		manager.startHTTP3DegradationFallbackLocked(state)
-		state.fallbackPending++
+		manager.addHTTP3FallbackLocked(state)
 		token = state.epoch
 		manager.h3FallbackMu.Unlock()
 		return token, false, false
@@ -476,15 +494,48 @@ func (manager *connectProxyManager) beginHTTP3Attempt(_ context.Context, target 
 	}
 	// Admit one half-open probe. Concurrent requests use the configured H2
 	// fallback immediately instead of repeating a slow QUIC handshake.
+	state.clearAttemptsLocked()
 	state.probing = true
 	state.epoch = manager.nextHTTP3EpochLocked()
 	state.h3InFlight = 1
-	state.fallbackPending = 0
-	state.fallbackReady = false
-	state.pendingCause = http3FallbackCauseNone
 	token = state.epoch
 	manager.h3FallbackMu.Unlock()
 	return token, true, true
+}
+
+// Overlapping H2 attempts can keep fallbackPending positive indefinitely.
+// Admit one periodic retry on a real request. A hard cached-route failure
+// after a canceled fallback gets one additional chance per pending window,
+// even if a previous retry is still dialing. Never overlap a cold start or
+// a half-open probe, or override confirmed H2 reachability.
+func (state *http3FallbackState) admitPendingRetryLocked(ctx context.Context, now time.Time, interval time.Duration) bool {
+	retry := &state.pendingRetry
+	if retry.next.IsZero() || state.fallbackReady {
+		return false
+	}
+	due := state.h3InFlight == 0 && !now.Before(retry.next)
+	failover := retry.canceled && !retry.failoverUsed && state.failures == 0 &&
+		state.pendingCause == http3FallbackCauseTransport &&
+		(state.h3InFlight == 0 || state.h3InFlight == 1 && retry.retried) &&
+		ctx != nil && ctx.Value(cachedBoostFailoverKey{}) == true
+	if !due && !failover {
+		return false
+	}
+	retry.next = now.Add(interval)
+	retry.retried = true
+	if failover {
+		retry.failoverUsed = true
+	}
+	return true
+}
+
+// Start the retry interval on the first H2 fallback. Degradation can be
+// reported long before the next real request.
+func (manager *connectProxyManager) addHTTP3FallbackLocked(state *http3FallbackState) {
+	if state.pending && state.pendingRetry.next.IsZero() {
+		state.pendingRetry.next = manager.timeNow().Add(manager.http3Cooldown(1))
+	}
+	state.fallbackPending++
 }
 
 // joinHTTP3PendingFallback lets a rule-level H2 bypass participate in an
@@ -502,7 +553,7 @@ func (manager *connectProxyManager) joinHTTP3PendingFallback(target *config.Targ
 	if state == nil || !state.pending && !state.probing {
 		return 0
 	}
-	state.fallbackPending++
+	manager.addHTTP3FallbackLocked(state)
 	return state.epoch
 }
 
@@ -549,8 +600,8 @@ func (manager *connectProxyManager) markHTTP3FailurePending(target *config.Targe
 		return
 	}
 	state.h3InFlight--
-	state.fallbackPending++
 	state.pending = true
+	manager.addHTTP3FallbackLocked(state)
 	if state.probing && state.cooldownCause != http3FallbackCauseNone {
 		state.pendingCause = state.cooldownCause
 	} else if state.pendingCause == http3FallbackCauseNone {
@@ -558,6 +609,16 @@ func (manager *connectProxyManager) markHTTP3FailurePending(target *config.Targe
 	}
 	state.probing = false
 	manager.resolveHTTP3FailureWindowLocked(state)
+}
+
+func (state *http3FallbackState) clearAttemptsLocked() {
+	state.pending = false
+	state.probing = false
+	state.h3InFlight = 0
+	state.fallbackPending = 0
+	state.fallbackReady = false
+	state.pendingRetry = http3PendingRetry{}
+	state.pendingCause = http3FallbackCauseNone
 }
 
 func (manager *connectProxyManager) abandonHTTP3Attempt(target *config.Target, token uint64) {
@@ -576,12 +637,7 @@ func (manager *connectProxyManager) abandonHTTP3Attempt(target *config.Target, t
 		// Capacity rejection or parent cancellation supplied no evidence of
 		// a failed probe. Invalidate this epoch and its H2-only observers
 		// without changing the existing network-failure backoff.
-		state.probing = false
-		state.pending = false
-		state.h3InFlight = 0
-		state.fallbackPending = 0
-		state.fallbackReady = false
-		state.pendingCause = http3FallbackCauseNone
+		state.clearAttemptsLocked()
 		state.epoch = manager.nextHTTP3EpochLocked()
 		return
 	}
@@ -630,6 +686,8 @@ func (manager *connectProxyManager) observeHTTP3Attempt(
 		// Any later H3 success wins and resets the path instead of making the
 		// outcome depend on goroutine completion order.
 		state.fallbackReady = true
+	} else if state.pending && parentErr == context.Canceled {
+		state.pendingRetry.canceled = true
 	}
 	manager.resolveHTTP3FailureWindowLocked(state)
 }
@@ -648,11 +706,6 @@ func (manager *connectProxyManager) resolveHTTP3FailureWindowLocked(state *http3
 	// Failed/canceled H2 attempts say nothing useful enough to suppress H3.
 	// Preserve the existing failure count after a failed half-open probe, but
 	// expire this epoch so the next request may probe again immediately.
-	state.pending = false
-	state.probing = false
-	state.h3InFlight = 0
-	state.fallbackPending = 0
-	state.fallbackReady = false
 	if state.pendingCause == http3FallbackCauseDegradation {
 		delay := manager.cooldownBase
 		if delay <= 0 {
@@ -660,7 +713,7 @@ func (manager *connectProxyManager) resolveHTTP3FailureWindowLocked(state *http3
 		}
 		state.degradationRetryAt = manager.timeNow().Add(delay)
 	}
-	state.pendingCause = http3FallbackCauseNone
+	state.clearAttemptsLocked()
 	state.epoch = manager.nextHTTP3EpochLocked()
 }
 
@@ -675,12 +728,7 @@ func (manager *connectProxyManager) commitHTTP3CooldownLocked(state *http3Fallba
 	if cause == http3FallbackCauseNone {
 		cause = http3FallbackCauseTransport
 	}
-	state.pending = false
-	state.probing = false
-	state.h3InFlight = 0
-	state.fallbackPending = 0
-	state.fallbackReady = false
-	state.pendingCause = http3FallbackCauseNone
+	state.clearAttemptsLocked()
 	state.cooldownCause = cause
 	state.degradationRetryAt = time.Time{}
 	state.failures++
@@ -693,12 +741,7 @@ func (manager *connectProxyManager) resetHTTP3FallbackStateLocked(state *http3Fa
 		return
 	}
 	state.failures = 0
-	state.pending = false
-	state.probing = false
-	state.h3InFlight = 0
-	state.fallbackPending = 0
-	state.fallbackReady = false
-	state.pendingCause = http3FallbackCauseNone
+	state.clearAttemptsLocked()
 	state.cooldownCause = http3FallbackCauseNone
 	state.retryAt = time.Time{}
 	if resetDegradation {
@@ -719,11 +762,8 @@ func (manager *connectProxyManager) startHTTP3DegradationFallbackLocked(state *h
 		return
 	}
 	state.epoch = manager.nextHTTP3EpochLocked()
+	state.clearAttemptsLocked()
 	state.pending = true
-	state.probing = false
-	state.h3InFlight = 0
-	state.fallbackPending = 0
-	state.fallbackReady = false
 	state.pendingCause = http3FallbackCauseDegradation
 	state.degradationRetryAt = time.Time{}
 }
@@ -864,6 +904,13 @@ func (manager *connectProxyManager) http3RoutePenalty(rule *config.Rule, target 
 func (manager *connectProxyManager) claimHTTP3BoostProbe(rule *config.Rule, target *config.Target, now time.Time) (uint64, bool) {
 	if manager == nil || target == nil || target.ConnectProxy == nil || len(target.ConnectProxy.Protocols) == 0 ||
 		target.ConnectProxy.Protocols[0] != config.ConnectProxyH3 {
+		return 0, false
+	}
+	// A warming H3-only canary would monopolize the decision while a
+	// mixed route can serve H2 or owns the rule's recovery probe. Without
+	// a canary lease the ordinary selector can still use H3 as a last resort.
+	if rule != nil && manager.h3RuleBreaker != nil && targetUsesOnlyHTTP3(target) &&
+		manager.h3RuleBreaker.restrictsOrdinaryH3(rule.Name, now) {
 		return 0, false
 	}
 	if rule != nil && manager.h3RuleBreaker != nil && targetUsesMixedHTTP3First(target) {
