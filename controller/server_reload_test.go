@@ -414,21 +414,33 @@ func TestReloadRulesAddsAndRemovesListener(t *testing.T) {
 }
 
 func TestConcurrentReloadAndConnectionsUseWholeGenerations(t *testing.T) {
+	const workers = 12
+	const connectionsPerWorker = 20
+	const totalConnections = workers * connectionsPerWorker
+
 	backendA := newReloadEchoBackend(t, "generation-a")
 	backendB := newReloadEchoBackend(t, "generation-b")
 	listen := unusedReloadAddress(t)
-	server, err := NewServer([]*config.Rule{reloadRule("concurrent", listen, backendA.addr())})
+	ruleFor := func(target string) *config.Rule {
+		rule := reloadRule("concurrent", listen, target)
+		// A worker can reconnect while earlier relays still drain. Every
+		// generation shares the listener's quota and all clients use loopback.
+		rule.MaxConnections = totalConnections
+		rule.MaxConnectionsPerIP = totalConnections
+		return rule
+	}
+	server, err := NewServer([]*config.Rule{ruleFor(backendA.addr())})
 	if err != nil {
 		t.Fatal(err)
 	}
+	admission := server.listenersByKey[listen].admission
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- server.Serve(ctx) }()
 	waitReloadServerReady(t, server)
 
-	const workers = 12
-	const connectionsPerWorker = 20
-	errorsSeen := make(chan error, workers*connectionsPerWorker)
+	errorsSeen := make(chan error, totalConnections)
 	var workersDone sync.WaitGroup
 	workersDone.Add(workers)
 	for worker := 0; worker < workers; worker++ {
@@ -464,7 +476,7 @@ func TestConcurrentReloadAndConnectionsUseWholeGenerations(t *testing.T) {
 		}
 		deadline := time.Now().Add(2 * time.Second)
 		for {
-			_, reloadErr := server.ReloadRules(context.Background(), []*config.Rule{reloadRule("concurrent", listen, target)})
+			_, reloadErr := server.ReloadRules(context.Background(), []*config.Rule{ruleFor(target)})
 			if reloadErr == nil {
 				break
 			}
@@ -488,6 +500,11 @@ func TestConcurrentReloadAndConnectionsUseWholeGenerations(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("server did not stop")
+	}
+	admission.mu.Lock()
+	defer admission.mu.Unlock()
+	if admission.active != 0 || len(admission.perIP) != 0 {
+		t.Fatalf("quota still held after shutdown: active=%d perIP=%v", admission.active, admission.perIP)
 	}
 }
 
