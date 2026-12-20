@@ -146,8 +146,7 @@ func newHTTP3RuleBreaker(now func() time.Time) *http3RuleBreaker {
 }
 
 func targetUsesMixedHTTP3First(target *config.Target) bool {
-	if target == nil || target.ConnectProxy == nil || len(target.ConnectProxy.Protocols) == 0 ||
-		target.ConnectProxy.Protocols[0] != config.ConnectProxyH3 {
+	if !targetUsesHTTP3First(target) {
 		return false
 	}
 	return protocolAppearsAfter(target.ConnectProxy.Protocols, 0, config.ConnectProxyH2)
@@ -199,7 +198,7 @@ func (breaker *http3RuleBreaker) beginWithLease(
 	now := breaker.now()
 	breaker.mu.Lock()
 	defer breaker.mu.Unlock()
-	state := breaker.rules[rule]
+	state := breaker.ruleAtLocked(rule, now)
 	if state == nil || state.phase == http3RuleBreakerClosed {
 		return 0, false, true
 	}
@@ -252,7 +251,7 @@ func (breaker *http3RuleBreaker) bypassing(rule string) bool {
 	}
 	breaker.mu.Lock()
 	defer breaker.mu.Unlock()
-	state := breaker.rules[rule]
+	state := breaker.ruleAtLocked(rule, breaker.now())
 	if state != nil {
 		breaker.expireEvaluationLocked(state, breaker.now())
 	}
@@ -267,7 +266,7 @@ func (breaker *http3RuleBreaker) recoveryProbeDue(rule string, now time.Time) bo
 	}
 	breaker.mu.Lock()
 	defer breaker.mu.Unlock()
-	state := breaker.rules[rule]
+	state := breaker.ruleAtLocked(rule, now)
 	return state != nil && state.phase == http3RuleBreakerCooldown && !now.Before(state.retryAt) &&
 		state.routeProbeToken == 0
 }
@@ -283,7 +282,7 @@ func (breaker *http3RuleBreaker) restrictsOrdinaryH3(rule string, now time.Time)
 	}
 	breaker.mu.Lock()
 	defer breaker.mu.Unlock()
-	state := breaker.rules[rule]
+	state := breaker.ruleAtLocked(rule, now)
 	if state == nil {
 		return false
 	}
@@ -302,7 +301,7 @@ func (breaker *http3RuleBreaker) claimRecoveryRouteProbe(
 	}
 	breaker.mu.Lock()
 	defer breaker.mu.Unlock()
-	state := breaker.rules[rule]
+	state := breaker.ruleAtLocked(rule, now)
 	if state == nil || state.phase != http3RuleBreakerCooldown || now.Before(state.retryAt) ||
 		state.routeProbeToken != 0 {
 		return 0, false
@@ -586,7 +585,7 @@ func (breaker *http3RuleBreaker) failProbationWithEvidence(rule string, token ui
 		return
 	}
 	breaker.mu.Lock()
-	state := breaker.rules[rule]
+	state := breaker.ruleAtLocked(rule, breaker.now())
 	if state == nil || state.phase != http3RuleBreakerProbation || state.probation.token != token {
 		breaker.mu.Unlock()
 		return
@@ -609,7 +608,28 @@ func (breaker *http3RuleBreaker) failProbationWithEvidence(rule string, token ui
 	logHTTP3RecoveryResult("HTTP/3 规则级恢复探测未通过，继续使用 HTTP/2", rule, reason, delay, result)
 }
 
+// A different rule can promote a new connection for the same endpoint.
+// Its predecessor stops receiving samples but may carry a tunnel indefinitely.
+// Enforce probation expiry on access as well as on samples. Start the next
+// cooldown at the observation deadline even when the next request is late.
+func (breaker *http3RuleBreaker) ruleAtLocked(rule string, now time.Time) *http3RuleBreakerState {
+	state := breaker.rules[rule]
+	if state != nil && state.phase == http3RuleBreakerProbation && state.probation.established {
+		deadline := state.probation.establishedAt.Add(http3RuleProbationMaxDuration)
+		if !now.Before(deadline) {
+			state.finishRecoveryLocked(deadline, "observation_timeout", false)
+			state.reenterCooldownAtLocked(deadline)
+			state.events["probation_failed"]++
+		}
+	}
+	return state
+}
+
 func (breaker *http3RuleBreaker) reenterCooldownLocked(state *http3RuleBreakerState) time.Duration {
+	return state.reenterCooldownAtLocked(breaker.now())
+}
+
+func (state *http3RuleBreakerState) reenterCooldownAtLocked(now time.Time) time.Duration {
 	if state.failures < len(http3RuleCooldownSteps) {
 		state.failures++
 	}
@@ -618,7 +638,7 @@ func (breaker *http3RuleBreaker) reenterCooldownLocked(state *http3RuleBreakerSt
 	}
 	delay := http3RuleCooldownSteps[min(state.failures, len(http3RuleCooldownSteps))-1]
 	state.phase = http3RuleBreakerCooldown
-	state.retryAt = breaker.now().Add(delay)
+	state.retryAt = now.Add(delay)
 	state.probation = http3RuleProbationState{}
 	state.evaluationBlackholes = nil
 	state.evaluationBlackholeOwned = false
@@ -670,7 +690,7 @@ func (breaker *http3RuleBreaker) noteDegradation(event http3RuleDegradationEvent
 	var opened []openedRule
 	breaker.mu.Lock()
 	for rule := range breaker.endpointRules[event.key] {
-		state := breaker.rules[rule]
+		state := breaker.ruleAtLocked(rule, event.at)
 		if state == nil {
 			continue
 		}
@@ -828,6 +848,18 @@ func (breaker *http3RuleBreaker) noteSample(event http3RuleSampleEvent) {
 			continue
 		}
 		probe := &state.probation
+		elapsed := event.at.Sub(probe.establishedAt)
+		// A sample at the boundary can finish the observation. A later
+		// one cannot retroactively provide evidence for this generation.
+		if elapsed > http3RuleProbationMaxDuration ||
+			elapsed == http3RuleProbationMaxDuration && !event.decision.Signals.Sampled {
+			breaker.ruleAtLocked(rule, event.at)
+			failed = append(failed, failedRule{
+				name: rule, delay: max(0, state.retryAt.Sub(event.at)),
+				reason: "insufficient_evidence", result: state.lastRecovery,
+			})
+			continue
+		}
 		probe.updateEvidence(event)
 		if event.connectionErr != nil || event.decision.Rotate {
 			probe.healthySamples = 0
@@ -847,8 +879,9 @@ func (breaker *http3RuleBreaker) noteSample(event http3RuleSampleEvent) {
 		}
 		// A counter discontinuity invalidates the loss window. Require a
 		// fresh run of healthy observations before leaving probation.
+		// A first blackhole window is still waiting for confirmation.
 		healthy := !signals.WindowReset && !signals.Warmup && !signals.RTTBad && !signals.LossBad &&
-			!signals.PayloadStalled && signals.BlockedWrites == 0
+			!signals.PayloadStalled && signals.BlockedWrites == 0 && signals.BlackholeWindows == 0
 		if healthy && (probe.lastHealthyAt.IsZero() || event.at.Sub(probe.lastHealthyAt) >= http3DegradationSampleInterval) {
 			probe.healthySamples++
 			probe.lastHealthyAt = event.at
@@ -856,7 +889,6 @@ func (breaker *http3RuleBreaker) noteSample(event http3RuleSampleEvent) {
 			probe.healthySamples = 0
 			probe.lastHealthyAt = time.Time{}
 		}
-		elapsed := event.at.Sub(probe.establishedAt)
 		enoughData := probe.payloadBytes >= http3RuleProbationMinPayload || probe.packetsSent >= http3RuleProbationMinPackets
 		if elapsed >= http3RuleProbationMinDuration && enoughData && probe.healthySamples >= http3RuleProbationHealthyCount {
 			result := state.finishRecoveryLocked(event.at, "recovered", false)
@@ -1061,7 +1093,8 @@ func (breaker *http3RuleBreaker) snapshot() []http3RuleBreakerGauge {
 	breaker.mu.Lock()
 	defer breaker.mu.Unlock()
 	result := make([]http3RuleBreakerGauge, 0, len(breaker.rules))
-	for rule, state := range breaker.rules {
+	for rule := range breaker.rules {
+		state := breaker.ruleAtLocked(rule, now)
 		if state == nil {
 			continue
 		}

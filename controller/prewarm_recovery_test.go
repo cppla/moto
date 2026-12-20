@@ -26,7 +26,7 @@ func TestPrewarmRecoveryDuringCheckout(t *testing.T) {
 	if !prewarmReuseSupported {
 		t.Skip("safe prewarm reuse is disabled on this platform")
 	}
-	for _, name := range []string{"healthy", "unhealthy", "unhealthy_miss", "cooling", "owned", "due", "saturated"} {
+	for _, name := range []string{"healthy", "unhealthy", "unhealthy_miss", "cooling", "cooling_miss", "owned", "due", "saturated"} {
 		t.Run(name, func(t *testing.T) {
 			listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 			if err != nil {
@@ -56,7 +56,7 @@ func TestPrewarmRecoveryDuringCheckout(t *testing.T) {
 				rule.HealthCheck = &config.HealthCheckConfig{FailureThreshold: 1, SuccessThreshold: 1}
 			}
 			runtime.trafficDials = newDialBulkhead(1, 1, 0)
-			if name == "saturated" || name == "unhealthy_miss" {
+			if name == "saturated" || name == "unhealthy_miss" || name == "cooling_miss" {
 				permit, _, err := runtime.trafficDials.tryAcquire(t.Context(), addr)
 				if err != nil {
 					t.Fatal(err)
@@ -80,7 +80,7 @@ func TestPrewarmRecoveryDuringCheckout(t *testing.T) {
 					return
 				}
 				failedAt := time.Now()
-				if name != "cooling" {
+				if name != "cooling" && name != "cooling_miss" {
 					// Simulate a pause longer than the cooldown without sleeping.
 					failedAt = failedAt.Add(-routeInitialCooldown - time.Second)
 				}
@@ -96,7 +96,7 @@ func TestPrewarmRecoveryDuringCheckout(t *testing.T) {
 			pool.idle = []idlePrewarmConn{{conn: hook, idleSince: time.Now().Add(-prewarmIdleTTL - time.Second)}}
 			// A miss closes the last expired entry. A saturated dial queue
 			// must not mask the resulting health failure or delay fallback.
-			hasLiveEntry := name != "unhealthy_miss"
+			hasLiveEntry := name != "unhealthy_miss" && name != "cooling_miss"
 			if hasLiveEntry {
 				pool.idle = append(pool.idle, idlePrewarmConn{conn: pooled, idleSince: time.Now()})
 			}
@@ -137,7 +137,7 @@ func TestPrewarmRecoveryDuringCheckout(t *testing.T) {
 				if fresh.RemoteAddr().String() != conn.LocalAddr().String() {
 					t.Fatal("probe returned a different connection than the new TCP handshake")
 				}
-			case "cooling", "owned":
+			case "cooling", "cooling_miss", "owned":
 				if !errors.Is(err, ErrCircuitOpen) || conn != nil || attempt.valid || starts != 0 ||
 					!after.CircuitOpen || after.HalfOpen != owner.valid || after.ProbeRequired {
 					t.Fatalf("checkout changed open circuit: starts=%d state=%+v err=%v", starts, after, err)

@@ -132,6 +132,7 @@ type http3FallbackState struct {
 	degradationActive   bool
 	degradationReason   http3DegradationReason
 	degradationRetryAt  time.Time
+	degradationNeedsH3  bool
 	lastBoostCanary     time.Time
 	boostCanaryInFlight bool
 	boostCanaryToken    uint64
@@ -466,7 +467,7 @@ func (manager *connectProxyManager) beginHTTP3Attempt(ctx context.Context, targe
 		return token, false, false
 	}
 	if state.failures == 0 && state.degradationActive && state.degradationStrikes >= 2 &&
-		!state.degradationRetryAt.IsZero() && !now.Before(state.degradationRetryAt) {
+		!state.degradationNeedsH3 && !state.degradationRetryAt.IsZero() && !now.Before(state.degradationRetryAt) {
 		manager.startHTTP3DegradationFallbackLocked(state)
 		manager.addHTTP3FallbackLocked(state)
 		token = state.epoch
@@ -483,7 +484,7 @@ func (manager *connectProxyManager) beginHTTP3Attempt(ctx context.Context, targe
 		// A half-open H3 probe is already deciding this epoch. Let this
 		// request use H2 immediately, but retain its result so a successful
 		// fallback can be committed if the probe later fails.
-		state.fallbackPending++
+		manager.addHTTP3FallbackLocked(state)
 		token = state.epoch
 		manager.h3FallbackMu.Unlock()
 		return token, false, false
@@ -532,7 +533,7 @@ func (state *http3FallbackState) admitPendingRetryLocked(ctx context.Context, no
 // Start the retry interval on the first H2 fallback. Degradation can be
 // reported long before the next real request.
 func (manager *connectProxyManager) addHTTP3FallbackLocked(state *http3FallbackState) {
-	if state.pending && state.pendingRetry.next.IsZero() {
+	if state.pendingRetry.next.IsZero() {
 		state.pendingRetry.next = manager.timeNow().Add(manager.http3Cooldown(1))
 	}
 	state.fallbackPending++
@@ -711,6 +712,9 @@ func (manager *connectProxyManager) resolveHTTP3FailureWindowLocked(state *http3
 		if delay <= 0 {
 			delay = http3FallbackCooldownBase
 		}
+		// With sparse traffic every arrival can be past this deadline.
+		// Give H3 a chance to respond before forcing another H2 check.
+		state.degradationNeedsH3 = true
 		state.degradationRetryAt = manager.timeNow().Add(delay)
 	}
 	state.clearAttemptsLocked()
@@ -731,6 +735,7 @@ func (manager *connectProxyManager) commitHTTP3CooldownLocked(state *http3Fallba
 	state.clearAttemptsLocked()
 	state.cooldownCause = cause
 	state.degradationRetryAt = time.Time{}
+	state.degradationNeedsH3 = false
 	state.failures++
 	state.retryAt = manager.timeNow().Add(manager.http3CooldownForCause(cause, state.failures))
 	state.epoch = manager.nextHTTP3EpochLocked()
@@ -741,6 +746,7 @@ func (manager *connectProxyManager) resetHTTP3FallbackStateLocked(state *http3Fa
 		return
 	}
 	state.failures = 0
+	state.degradationNeedsH3 = false
 	state.clearAttemptsLocked()
 	state.cooldownCause = http3FallbackCauseNone
 	state.retryAt = time.Time{}
@@ -830,6 +836,7 @@ func (manager *connectProxyManager) noteHTTP3Recovery(key http3ConnectTransportK
 	state := manager.h3Fallback[key]
 	if state != nil {
 		state.degradationActive = false
+		state.degradationNeedsH3 = false
 		state.degradationReason = http3DegradationReasonNone
 		state.lastBoostCanary = time.Time{}
 		state.boostCanaryInFlight = false
@@ -838,16 +845,20 @@ func (manager *connectProxyManager) noteHTTP3Recovery(key http3ConnectTransportK
 	manager.h3FallbackMu.Unlock()
 }
 
+func targetUsesHTTP3First(target *config.Target) bool {
+	return target != nil && target.ConnectProxy != nil && len(target.ConnectProxy.Protocols) > 0 &&
+		target.ConnectProxy.Protocols[0] == config.ConnectProxyH3
+}
+
 // http3RoutePenalty is a protocol-only Boost signal. It never mutates the
 // target-wide circuit breaker, so a slow H3 path cannot suppress healthy H2.
 func (manager *connectProxyManager) http3RoutePenalty(rule *config.Rule, target *config.Target, now time.Time) time.Duration {
-	if manager == nil || target == nil || target.ConnectProxy == nil || len(target.ConnectProxy.Protocols) == 0 {
+	if manager == nil || !targetUsesHTTP3First(target) {
 		return 0
 	}
 	if rule != nil && manager.h3RuleBreaker != nil {
-		// When rule recovery is due, penalize every cached/selected target for this
-		// one decision so Boost performs a fresh selection and can reserve the
-		// eligible mixed-protocol canary even if the previous winner was H2-only.
+		// Keep H2 available when no mixed target can claim probation. The
+		// cache check separately forces a fresh selection for a due probe.
 		if manager.h3RuleBreaker.recoveryProbeDue(rule.Name, now) {
 			return http3DegradationPenaltyBase
 		}
@@ -857,15 +868,9 @@ func (manager *connectProxyManager) http3RoutePenalty(rule *config.Rule, target 
 				// cooldown, or probation owns the rule.
 				return 0
 			}
-			if target.ConnectProxy.Protocols[0] == config.ConnectProxyH3 {
-				// Prefer any H2-capable route, but retain fail-open behavior when
-				// every configured/healthy candidate is H3-only.
-				return http3DegradationPenaltyBase
-			}
+			// Prefer H2 when available, but keep H3-only as a last resort.
+			return http3DegradationPenaltyBase
 		}
-	}
-	if target.ConnectProxy.Protocols[0] != config.ConnectProxyH3 {
-		return 0
 	}
 	key := http3ConnectKey(target)
 	mixedFallback := protocolAppearsAfter(target.ConnectProxy.Protocols, 0, config.ConnectProxyH2)
@@ -896,14 +901,29 @@ func (manager *connectProxyManager) http3RoutePenalty(rule *config.Rule, target 
 	return manager.http3DegradationPenaltyLocked(state)
 }
 
+func (state *http3FallbackState) boostCanaryLimited(now time.Time) bool {
+	return state != nil && (state.boostCanaryInFlight ||
+		!state.lastBoostCanary.IsZero() && now.Sub(state.lastBoostCanary) < http3BoostCanaryInterval)
+}
+
+// A rate-limited H3 canary must not take the rule's only recovery
+// slot from another target that can probe now.
+func (manager *connectProxyManager) http3BoostCanaryLimited(target *config.Target, now time.Time) bool {
+	if manager == nil {
+		return false
+	}
+	manager.h3FallbackMu.Lock()
+	defer manager.h3FallbackMu.Unlock()
+	return manager.h3Fallback[http3ConnectKey(target)].boostCanaryLimited(now)
+}
+
 // claimHTTP3BoostProbe reserves one real Boost request for a lazy H3 rotation
 // candidate. The reservation is target-wide and rate-limited, so concurrent
 // selectors keep preferring healthy alternatives while a single canary gets a
 // chance to promote the replacement connection. The H3 transport itself also
 // enforces one warming canary in flight.
 func (manager *connectProxyManager) claimHTTP3BoostProbe(rule *config.Rule, target *config.Target, now time.Time) (uint64, bool) {
-	if manager == nil || target == nil || target.ConnectProxy == nil || len(target.ConnectProxy.Protocols) == 0 ||
-		target.ConnectProxy.Protocols[0] != config.ConnectProxyH3 {
+	if manager == nil || !targetUsesHTTP3First(target) {
 		return 0, false
 	}
 	// A warming H3-only canary would monopolize the decision while a
@@ -936,11 +956,7 @@ func (manager *connectProxyManager) claimHTTP3BoostProbe(rule *config.Rule, targ
 		(state.pending || state.probing || state.failures > 0) {
 		return 0, false
 	}
-	if state.boostCanaryInFlight {
-		return 0, false
-	}
-	interval := http3BoostCanaryInterval
-	if !state.lastBoostCanary.IsZero() && now.Sub(state.lastBoostCanary) < interval {
+	if state.boostCanaryLimited(now) {
 		return 0, false
 	}
 	manager.h3BoostCanaryEpoch++
@@ -1117,11 +1133,10 @@ func connectProxyErrorIsRouteNeutral(err error) bool {
 		if errors.As(children[len(children)-1], &finalStatus) {
 			return connectProxyStatusIsRouteNeutral(finalStatus.statusCode)
 		}
-		// Stream-credit capacity is a local scheduling observation. It may be
-		// joined with the setup deadline that revealed exhausted peer credit.
-		// Treat that composite as neutral only after giving any concrete final
-		// HTTP response precedence, so capacity cannot mask a 407 or 429.
-		if errors.Is(err, errConnectProxyProtocolCapacity) {
+		// Only the deadline paired with a local capacity observation
+		// belongs to that observation. A separate protocol's dial error
+		// still describes the route, even if the first pool was full.
+		if len(children) == 2 && children[0] == errConnectProxyProtocolCapacity && children[1] == context.DeadlineExceeded {
 			return true
 		}
 		for _, child := range children {
@@ -1131,26 +1146,15 @@ func connectProxyErrorIsRouteNeutral(err error) bool {
 		}
 		return true
 	}
-	if errors.Is(err, errConnectProxyProtocolCapacity) {
-		return true
+	if wrapped := errors.Unwrap(err); wrapped != nil {
+		return connectProxyErrorIsRouteNeutral(wrapped)
 	}
 	var statusErr *connectProxyStatusError
 	if errors.As(err, &statusErr) {
 		return connectProxyStatusIsRouteNeutral(statusErr.statusCode)
 	}
-	if err == errConnectProxyProtocolUnavailable {
-		return true
-	}
-	if err == errConnectProxyProtocolCoolingDown {
-		return true
-	}
-	if err == errConnectProxyProtocolCapacity {
-		return true
-	}
-	if wrapped := errors.Unwrap(err); wrapped != nil {
-		return connectProxyErrorIsRouteNeutral(wrapped)
-	}
-	return false
+	return err == errConnectProxyProtocolUnavailable || err == errConnectProxyProtocolCoolingDown ||
+		err == errConnectProxyProtocolCapacity
 }
 
 // A concrete 403/502/503/504 CONNECT response proves that the configured proxy
@@ -1193,10 +1197,10 @@ func connectProxyStatusAllowsProtocolFallback(statusCode int) bool {
 
 func connectProxyRouteObservationError(err error) error {
 	if connectProxyErrorIsRouteNeutral(err) {
-		// A local cleanup wait cannot establish reachability. Release a
-		// half-open probe without changing prior failures. A concrete
-		// response from a later fallback still takes precedence.
-		if errors.Is(err, errHTTP2SetupCleanupDeadline) {
+		// Neither local pool saturation nor waiting for a previous setup
+		// to finish proves reachability. Release the half-open permit
+		// without clearing failures unless a fallback actually responded.
+		if errors.Is(err, errConnectProxyProtocolCapacity) {
 			status := connectProxyFinalStatusError(err)
 			if status == nil || !connectProxyStatusIsRouteNeutral(status.statusCode) {
 				return context.Canceled

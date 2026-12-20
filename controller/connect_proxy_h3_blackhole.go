@@ -255,7 +255,7 @@ func (breaker *http3RuleBreaker) beginUDPBlackholeValidation(
 	now := breaker.now()
 	breaker.mu.Lock()
 	defer breaker.mu.Unlock()
-	state := breaker.rules[rule]
+	state := breaker.ruleAtLocked(rule, now)
 	memberships := breaker.endpointRules[scope.key]
 	if state == nil || scope.slot == nil {
 		return 0, false, false
@@ -303,7 +303,11 @@ func (breaker *http3RuleBreaker) beginUDPBlackholeValidation(
 	}
 	breaker.appendUDPBlackholeScopeLocked(state, scope)
 	state.evaluationInFlight++
-	state.evaluationDeadline = now.Add(http3UDPBlackholeH2ProbeTimeout)
+	// Joining an existing evaluation must not extend its hard deadline.
+	deadline := now.Add(http3UDPBlackholeH2ProbeTimeout)
+	if state.evaluationDeadline.IsZero() || deadline.Before(state.evaluationDeadline) {
+		state.evaluationDeadline = deadline
+	}
 	return state.evaluationToken, true, false
 }
 

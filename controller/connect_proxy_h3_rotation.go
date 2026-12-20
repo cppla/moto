@@ -106,6 +106,10 @@ func (manager *http3ConnectManager) newTransportSlotLocked(
 	lifecycle http3TransportLifecycle,
 	limit int,
 ) (*http3ConnectTransportSlot, error) {
+	// Rule probation and replacement slots share the peer's learned limit.
+	if learned := manager.learnedStreamLimits[key]; learned > 0 && (limit <= 0 || learned < limit) {
+		limit = learned
+	}
 	setupOwner, cancelSetup := context.WithCancel(manager.dialCtx)
 	transport := manager.newTransport(key, setupOwner)
 	if transport == nil {
@@ -789,15 +793,17 @@ func (manager *http3ConnectManager) promoteHTTP3Candidate(
 		manager.observerMu.Lock()
 	}
 	manager.mu.Unlock()
+	// The first drain check takes mu synchronously. Finish publishing
+	// before any cleanup so a second promotion can lock mu then observerMu.
+	if recovered != nil {
+		recovered(key)
+		manager.observerMu.Unlock()
+	}
 	if closeSource != nil {
 		closeSource.close()
 	}
 	if forcedDrain != nil {
 		manager.startHTTP3ForcedDrainMonitor(forcedDrain)
-	}
-	if recovered != nil {
-		recovered(key)
-		manager.observerMu.Unlock()
 	}
 	manager.logger.Info("HTTP/3 退化连接已平滑轮换",
 		zap.String("targetAddr", key.address),

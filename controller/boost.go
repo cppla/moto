@@ -93,8 +93,9 @@ type boostDialRelease func()
 type boostDialAcquireFunc func(context.Context, *config.Rule, string, bool) (boostDialRelease, error)
 
 type boostRouteDialOptions struct {
-	tryOnly bool
-	onStart func()
+	tryOnly         bool
+	onStart         func()
+	cachedHTTP3Only bool
 }
 
 type boostRouteDialFunc func(context.Context, *config.Rule, string, boostRouteDialOptions) (net.Conn, routeAttempt, error)
@@ -202,7 +203,10 @@ func (runtime *routingRuntime) loadUsableBoostWinnerToken(key string, rule *conf
 		return entry, true
 	}
 	snapshot := runtime.routes.snapshot(rule, target.Address, now)
-	if !snapshot.CircuitOpen && runtime.routes.protocolPenalty(rule, target, now) == 0 {
+	// A due mixed probe must bypass even an H2-first cache hit. H3-first
+	// targets already account for this in their protocol penalty.
+	bypassH2 := target.ConnectProxy != nil && !targetUsesHTTP3First(target) && runtime.boostRuleProbeDue(rule, now)
+	if !snapshot.CircuitOpen && !bypassH2 && runtime.routes.protocolPenalty(rule, target, now) == 0 {
 		return entry, true
 	}
 	runtime.deleteBoostWinnerIfCurrent(boostWinnerToken{
@@ -424,14 +428,11 @@ func (runtime *routingRuntime) raceCachedBoostTarget(
 	prepare boostPrepareFunc,
 ) (cachedBoostOutcome, error) {
 	delay := runtime.cachedBoostHedgeDelay(rule, cachedAddr)
-	dial := func(dialCtx context.Context, dialRule *config.Rule, addr string, options boostRouteDialOptions) (net.Conn, routeAttempt, error) {
-		return runtime.outboundDialRouteWithOptions(dialCtx, dialRule, addr, options.tryOnly, options.onStart)
-	}
 	return runtime.raceCachedBoostTargetWithDial(
 		ctx,
 		rule,
 		cachedAddr,
-		dial,
+		runtime.outboundDialRouteWithAdmission,
 		prepare,
 		delay,
 		nil,
@@ -440,9 +441,8 @@ func (runtime *routingRuntime) raceCachedBoostTarget(
 
 // raceCachedBoostTargetWithDial starts only the cached route initially. A hard
 // failure immediately fills the normal Top-2 decision window from other
-// routes, while a merely slow dial starts one hedge only after hedgeReady. All
-// candidates use the supplied route dialer; production wraps
-// outboundDialRouteWithOptions, which owns active-health checks, route attempts,
+// routes, while a merely slow dial starts one hedge only after hedgeReady.
+// Production uses outboundDialRouteWithAdmission for health, route attempts,
 // prewarm, metrics, foreground dial-bulkhead admission, and precise start
 // notifications. Delayed alternatives use immediate-only admission.
 func (runtime *routingRuntime) raceCachedBoostTargetWithDial(
@@ -466,9 +466,7 @@ func (runtime *routingRuntime) raceCachedBoostTargetWithDial(
 		return outcome, errors.New("cached boost target is empty")
 	}
 	if dial == nil {
-		dial = func(dialCtx context.Context, dialRule *config.Rule, addr string, options boostRouteDialOptions) (net.Conn, routeAttempt, error) {
-			return runtime.outboundDialRouteWithOptions(dialCtx, dialRule, addr, options.tryOnly, options.onStart)
-		}
+		dial = runtime.outboundDialRouteWithAdmission
 	}
 	if err := ctx.Err(); err != nil {
 		return outcome, err
@@ -570,6 +568,7 @@ func (runtime *routingRuntime) raceCachedBoostTargetWithDial(
 			options := boostRouteDialOptions{tryOnly: tryOnly}
 			if primary {
 				options.onStart = onPrimaryStart
+				options.cachedHTTP3Only = targetUsesOnlyHTTP3(cachedTarget)
 			} else if delayed {
 				options.onStart = onDelayedStart
 			}
@@ -742,6 +741,10 @@ func (runtime *routingRuntime) raceCachedBoostTargetWithDial(
 				continue
 			}
 			if result.err != nil && !errors.Is(result.err, context.Canceled) {
+				if connectProxyOnlyCause(result.err, errConnectProxyProtocolCapacity) {
+					// A full H3 pool rejected the target before network I/O.
+					actualAttempts--
+				}
 				dialErrors = append(dialErrors, fmt.Errorf("%s: %w", result.addr, result.err))
 				if isCached {
 					if config.IsConnectProtocol(rule.Protocol) && connectProxyErrorIsRouteNeutral(result.err) {
@@ -899,6 +902,7 @@ func (runtime *routingRuntime) raceBoostTargetsTracked(
 	maintenanceCapacityLimited := false
 	foregroundGlobalCapacityLimited := false
 	foregroundFallbackTryOnly := false
+	afterExclusiveProbe := false
 	var foregroundCapacityErr error
 	launchAvailable := func(tryOnly bool) bool {
 		if maintenanceCapacityLimited || foregroundGlobalCapacityLimited || actualAttempts >= targetAttemptLimit {
@@ -934,6 +938,20 @@ func (runtime *routingRuntime) raceBoostTargetsTracked(
 			if len(candidates) == 0 {
 				break
 			}
+			// With one CONNECT attempt left after a serial probe, prefer
+			// a ready fallback to a queue at a higher-ranked, full target.
+			// Admission still checks both global and per-target capacity.
+			if afterExclusiveProbe && config.IsConnectProtocol(rule.Protocol) && len(candidates) > 1 &&
+				actualAttempts+1 == targetAttemptLimit &&
+				!runtime.trafficDials.targetHasCapacity(candidates[0].target.Address) {
+				for i, next := range candidates[1:] {
+					addr := next.target.Address
+					if !runtime.health.unhealthy(rule, addr) && runtime.trafficDials.targetHasCapacity(addr) {
+						candidates[0], candidates[i+1] = next, candidates[0]
+						break
+					}
+				}
+			}
 			before := len(attempted)
 			for _, candidate := range candidates {
 				if launched == capacity || actualAttempts >= targetAttemptLimit {
@@ -957,6 +975,7 @@ func (runtime *routingRuntime) raceBoostTargetsTracked(
 					}
 					candidate.explorationLease = lease
 				}
+				exclusiveProbe := candidate.recoveryProbe || candidate.protocolProbe.token != 0
 				actualAttempts++
 				active++
 				launched++
@@ -979,7 +998,7 @@ func (runtime *routingRuntime) raceBoostTargetsTracked(
 					// while queued behind another rule's dials to the same target.
 					admissionCtx := dialCtx
 					var probeDeadline time.Time
-					if candidate.recoveryProbe {
+					if exclusiveProbe {
 						if deadline, ok := boostRecoveryDeadline(dialCtx, rule, time.Now()); ok {
 							probeDeadline = deadline
 							admissionCtx = context.WithValue(dialCtx, dialWaitDeadlineKey{}, dialWaitReserve{
@@ -1021,7 +1040,7 @@ func (runtime *routingRuntime) raceBoostTargetsTracked(
 					// Any protocol setup runs after release under the decision context.
 					conn, err := func() (net.Conn, error) {
 						defer releaseDial()
-						if candidate.recoveryProbe {
+						if exclusiveProbe {
 							if deadline, ok := boostRecoveryDeadline(dialCtx, rule, started); ok && runtime.boostRecoveryFallback(rule, addr, started) != "" {
 								// Normally admission and setup share one deadline. If a
 								// grant raced expiry or no fallback was available then,
@@ -1049,7 +1068,8 @@ func (runtime *routingRuntime) raceBoostTargetsTracked(
 					metricDial(rule.Name, addr, latency, err)
 					finish(dialResult{conn: conn, addr: addr, attempt: attempt, err: err})
 				}()
-				if candidate.protocolProbe.token != 0 || candidate.recoveryProbe {
+				if exclusiveProbe {
+					afterExclusiveProbe = true
 					// Do not race a recovery canary against a healthy route. It must
 					// receive one complete setup result; ordinary alternatives refill
 					// the remaining target-attempt slot only after a real failure.
@@ -1118,6 +1138,10 @@ func (runtime *routingRuntime) raceBoostTargetsTracked(
 				continue
 			}
 			if result.err != nil && !errors.Is(result.err, context.Canceled) {
+				if connectProxyOnlyCause(result.err, errConnectProxyProtocolCapacity) {
+					// A full H3 pool rejected the target before network I/O.
+					actualAttempts--
+				}
 				dialErrors = append(dialErrors, fmt.Errorf("%s: %w", result.addr, result.err))
 			}
 			launchAvailable(foregroundFallbackTryOnly)
@@ -1241,7 +1265,7 @@ func boostDecisionTimeout(rule *config.Rule) time.Duration {
 	return time.Duration(rule.Timeout) * time.Millisecond
 }
 
-// A half-open target probes its protocols serially, without a parallel hedge.
+// Circuit and protocol recovery probes run alone, without a parallel hedge.
 // Check the last-quarter reserve at admission and at the queue cutoff, when
 // fallback health and local capacity may differ from those at queue entry.
 func boostRecoveryDeadline(ctx context.Context, rule *config.Rule, now time.Time) (time.Time, bool) {
@@ -1329,6 +1353,11 @@ func (runtime *routingRuntime) http3OnlyRecoveryRestricted(rule *config.Rule, ta
 	return hasUnpenalized
 }
 
+func (runtime *routingRuntime) boostRuleProbeDue(rule *config.Rule, now time.Time) bool {
+	return rule != nil && runtime.connectProxy != nil && runtime.connectProxy.h3RuleBreaker != nil &&
+		runtime.connectProxy.h3RuleBreaker.recoveryProbeDue(rule.Name, now)
+}
+
 // claimBoostRecoveryProbe composes target-circuit recovery with protocol-level
 // H3 routing state. A degraded H3-only route may recover beside a healthy peer
 // only after claiming both the rule's target-recovery slot and the target's
@@ -1350,8 +1379,16 @@ func (runtime *routingRuntime) claimBoostRecoveryProbeBeforeSelection(rule *conf
 		beforeSelection()
 	}
 	excluded, penalized, hasUnpenalized := runtime.boostRecoveryPolicy(rule, now)
-	protocolRecoveryDue := runtime.connectProxy != nil && runtime.connectProxy.h3RuleBreaker != nil &&
-		runtime.connectProxy.h3RuleBreaker.recoveryProbeDue(rule.Name, now)
+	protocolRecoveryDue := false
+	if runtime.boostRuleProbeDue(rule, now) {
+		// Only reserve the decision for a mixed target if one is eligible.
+		for _, target := range penalized {
+			if targetUsesMixedHTTP3First(target) {
+				protocolRecoveryDue = true
+				break
+			}
+		}
+	}
 	if protocolRecoveryDue {
 		// Rule-level recovery owns this request's H3 opportunity. A due target
 		// circuit that cannot participate in mixed H3/H2 probation must not take
@@ -1362,10 +1399,10 @@ func (runtime *routingRuntime) claimBoostRecoveryProbeBeforeSelection(rule *conf
 				excluded[target.Address] = struct{}{}
 			}
 		}
-	}
-	if hasUnpenalized {
+	} else if hasUnpenalized {
 		for address, target := range penalized {
-			if !targetUsesOnlyHTTP3(target) || runtime.http3OnlyRecoveryRestricted(rule, target, now) {
+			if !targetUsesOnlyHTTP3(target) || runtime.http3OnlyRecoveryRestricted(rule, target, now) ||
+				runtime.connectProxy.http3BoostCanaryLimited(target, now) {
 				excluded[address] = struct{}{}
 			}
 		}

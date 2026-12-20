@@ -68,6 +68,12 @@ func (runtime *routingRuntime) dialSequentialConnectProxyTargets(
 			return connection, attempt, candidate.Address, nil
 		}
 		failures = append(failures, err)
+		if connectProxyOnlyCause(err, errConnectProxyProtocolCapacity) {
+			// No transport was started. Keep the address excluded and
+			// return its attempt to the next configured target.
+			started--
+			continue
+		}
 		if isDialBulkheadError(err) {
 			if !isDialTargetBulkheadSaturation(err) {
 				break
@@ -191,18 +197,18 @@ func connectProxyStatusFailureClass(statusErr *connectProxyStatusError) connectP
 	return classifyConnectProxyStatus(statusErr.statusCode)
 }
 
-// A circuit rejection describes the entire decision only when every cause is
-// ErrCircuitOpen. errors.Is alone also matches a single rejected candidate
-// joined with another candidate's actual dial failure.
-func connectProxyOnlyCircuitOpen(err error) bool {
+// All leaves must match. A local pool rejection joined with either
+// a stream-credit deadline or a real fallback failure spent an attempt.
+// errors.Is alone matches any child of the composite error.
+func connectProxyOnlyCause(err, cause error) bool {
 	for err != nil {
-		if err == ErrCircuitOpen {
+		if err == cause {
 			return true
 		}
 		if joined, ok := err.(interface{ Unwrap() []error }); ok {
 			children := joined.Unwrap()
 			for _, child := range children {
-				if !connectProxyOnlyCircuitOpen(child) {
+				if !connectProxyOnlyCause(child, cause) {
 					return false
 				}
 			}
@@ -231,7 +237,7 @@ func connectProxyErrorIdentity(err error, fallbackTarget string) (target, protoc
 		class = connectProxyAttemptTimeout
 	case errors.Is(err, context.Canceled):
 		class = connectProxyAttemptCanceled
-	case connectProxyOnlyCircuitOpen(err):
+	case connectProxyOnlyCause(err, ErrCircuitOpen):
 		class = connectProxyLogCircuitOpen
 	default:
 		class = connectProxyAttemptTransportError

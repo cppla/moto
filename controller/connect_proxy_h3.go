@@ -709,8 +709,11 @@ func (manager *http3ConnectManager) releaseTransport(
 		// idle physical connections behind the Transport's current cache entry.
 		remove = remove || slot.hasMultiplePhysicalConnections()
 		if slot.lifecycle == http3TransportServing && !remove {
+			// A short canary can finish while another serving connection
+			// is still degraded. Keep the best reusable connection.
 			for _, candidate := range manager.transports[key] {
-				if candidate != nil && candidate != slot && candidate.lifecycle == http3TransportServing {
+				if candidate != nil && candidate != slot && candidate.lifecycle == http3TransportServing &&
+					http3TransportHealthRank(candidate.health) <= http3TransportHealthRank(slot.health) {
 					remove = true
 					break
 				}
@@ -817,6 +820,9 @@ func (manager *http3ConnectManager) dialWithCandidateRetrySource(
 	}
 	if target == nil || target.ConnectProxy == nil {
 		return nil, errors.New("HTTP/3 CONNECT target is not configured")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	key := http3ConnectKey(target)
 	var transport *http3.Transport
@@ -936,7 +942,10 @@ func (manager *http3ConnectManager) dialWithCandidateRetrySource(
 		}
 		candidateFailed := false
 		var candidateRetrySource *http3CandidateRetrySource
-		if candidateAttempt && ctx.Err() == nil {
+		// A stalled replacement handshake must back off or every serial
+		// request selects it again. A canceled hedge or a CONNECT already
+		// waiting for a destination response is inconclusive.
+		if candidateAttempt && (callerErr == nil || callerErr == context.DeadlineExceeded && !gotConnection.Load()) {
 			candidateRetrySource, candidateFailed = manager.markHTTP3CandidateFailed(key, transportSlot, setupErr)
 		}
 		if callerErr == nil && ctx.Err() == nil && streamCtx.Err() == nil {

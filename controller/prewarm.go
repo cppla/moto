@@ -454,6 +454,16 @@ func (runtime *routingRuntime) outboundDialRouteWithOptions(
 	tryOnly bool,
 	onStart func(),
 ) (net.Conn, routeAttempt, error) {
+	return runtime.outboundDialRouteWithAdmission(ctx, rule, addr, boostRouteDialOptions{tryOnly: tryOnly, onStart: onStart})
+}
+
+func (runtime *routingRuntime) outboundDialRouteWithAdmission(
+	ctx context.Context,
+	rule *config.Rule,
+	addr string,
+	options boostRouteDialOptions,
+) (net.Conn, routeAttempt, error) {
+	onStart := options.onStart
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -488,7 +498,14 @@ func (runtime *routingRuntime) outboundDialRouteWithOptions(
 			}
 			return nil, routeAttempt{}, err
 		}
-		if ok {
+		if !ok {
+			// Closing an expired socket may have raced a circuit opening.
+			// Leave the remaining dial budget for the next target.
+			current := runtime.routes.snapshot(rule, addr, time.Now())
+			if current.CircuitOpen && !current.ProbeRequired {
+				return nil, routeAttempt{}, ErrCircuitOpen
+			}
+		} else {
 			attempt, err := runtime.routes.beginWithProbePolicy(rule, addr, time.Now(), false)
 			if err == nil {
 				if onStart != nil {
@@ -507,7 +524,7 @@ func (runtime *routingRuntime) outboundDialRouteWithOptions(
 
 	var permit *dialPermit
 	var err error
-	if tryOnly {
+	if options.tryOnly {
 		permit, err = runtime.tryAcquireTrafficDial(ctx, rule, addr)
 	} else {
 		permit, err = runtime.acquireTrafficDial(ctx, rule, addr)
@@ -522,7 +539,16 @@ func (runtime *routingRuntime) outboundDialRouteWithOptions(
 		return nil, routeAttempt{}, ErrActiveHealthUnhealthy
 	}
 
-	attempt, err := runtime.routes.begin(rule, addr, time.Now())
+	// A cached H3-only winner may have queued before its rule switched
+	// to H2. Yield to a usable fallback, but keep the last route available.
+	now = time.Now()
+	if options.cachedHTTP3Only && runtime.connectProxy != nil && runtime.connectProxy.h3RuleBreaker != nil &&
+		runtime.connectProxy.h3RuleBreaker.restrictsOrdinaryH3(rule.Name, now) &&
+		runtime.boostRecoveryFallback(rule, addr, now) != "" {
+		permit.release()
+		return nil, routeAttempt{}, ErrCircuitOpen
+	}
+	attempt, err := runtime.routes.begin(rule, addr, now)
 	if err != nil {
 		permit.release()
 		return nil, routeAttempt{}, err

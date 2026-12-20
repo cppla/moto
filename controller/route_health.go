@@ -844,9 +844,8 @@ func (registry *routeHealthRegistry) selectTargetSelections(
 	registry.Unlock()
 
 	// Atomically reserve at most one due protocol canary and put that target
-	// first. Usually an unpenalized alternative exists; a rule-wide H3 recovery
-	// probe is the exception because every target in that rule is deliberately
-	// penalized until one exclusive data-plane probation is admitted.
+	// first. A due H3 rule probe can take priority over an H2-first target.
+	// If no mixed target is eligible, keep the unpenalized H2 alternatives.
 	var protocolProbe routeTargetSelection
 	if reserveProtocolProbe {
 		probeCandidates := make([]routeCandidate, 0, len(unobserved)+len(observed))
