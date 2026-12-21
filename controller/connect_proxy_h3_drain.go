@@ -204,7 +204,7 @@ func (manager *http3ConnectManager) armHTTP3ForcedDrainsForBreaker(
 	}
 	manager.mu.Unlock()
 	for _, slot := range closeSlots {
-		slot.close()
+		manager.closeIdleTransport(slot)
 	}
 	for _, monitor := range monitors {
 		manager.startHTTP3ForcedDrainMonitor(monitor)
@@ -262,7 +262,7 @@ func (manager *http3ConnectManager) armHTTP3ForcedDrainForBlackhole(
 	}
 	manager.mu.Unlock()
 	if closeSlot != nil {
-		closeSlot.close()
+		manager.closeIdleTransport(closeSlot)
 	}
 	if monitor != nil {
 		manager.startHTTP3ForcedDrainMonitor(monitor)

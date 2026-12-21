@@ -1,5 +1,5 @@
-github.com/cppla/quic-go v0.63.1-0.20261221081657-4cdbb12be36e h1:oapJ+ZZ9UmDYVmbBm00R2dmmas8hlIddmSyePnLFpUo=
-github.com/cppla/quic-go v0.63.1-0.20261221081657-4cdbb12be36e/go.mod h1:4TaLfTgH44hlu+bY3JhQBtl3WkbFuGG6FSBcg1mDRSc=
+github.com/cppla/quic-go v0.63.1-0.20261221085126-713ba981dd54 h1:mAcKbAgbB2DBJYdceoBF3u4fheCe/CmMmYbsy5Irii8=
+github.com/cppla/quic-go v0.63.1-0.20261221085126-713ba981dd54/go.mod h1:4TaLfTgH44hlu+bY3JhQBtl3WkbFuGG6FSBcg1mDRSc=
 github.com/cppla/utls v0.0.0-20261221081319-0214c99182d1 h1:RQEBF7AKyeqcTJpOumB/gn2iiSb4fnm7VbGEgkP28aU=
 github.com/cppla/utls v0.0.0-20261221081319-0214c99182d1/go.mod h1:rc/ctWeKlh9LSk5k90KlSPcwF7P6D31mn/9GI2NAfBI=
 github.com/klauspost/compress v1.20.2 h1:v5tiZvm1KGLyg5d5oXdXe3lsSPrbEUiKoXGia//I7Qo=

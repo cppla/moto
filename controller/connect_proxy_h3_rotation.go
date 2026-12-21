@@ -800,7 +800,7 @@ func (manager *http3ConnectManager) promoteHTTP3Candidate(
 		manager.observerMu.Unlock()
 	}
 	if closeSource != nil {
-		closeSource.close()
+		manager.closeIdleTransport(closeSource)
 	}
 	if forcedDrain != nil {
 		manager.startHTTP3ForcedDrainMonitor(forcedDrain)

@@ -445,3 +445,51 @@ func TestHTTP3ErroredSlotPreservesWarmingCandidateLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestHTTP3GoAwayRedialTimeoutDoesNotReduceStreamLimit(t *testing.T) {
+	servers := make(chan *http3.Server, 1)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		servers <- r.Context().Value(http3.ServerContextKey).(*http3.Server)
+		echoHTTP3OwnershipTunnel(w, r)
+	})
+	// Keep the only stream occupied. Whether GOAWAY arrives before or
+	// during the next open, the transport has to retry on another connection.
+	endpoint, roots, closeServer, _ := startHTTP3ConnectTestServerWithQUICConfig(t, handler, &quic.Config{MaxIncomingStreams: 1})
+	defer closeServer()
+	mgr := newHTTP3ConnectManager(func(key http3ConnectTransportKey, owner context.Context) *http3.Transport {
+		tr := newHTTP3ConnectTransportWithOwner(key, owner)
+		tr.TLSClientConfig.RootCAs = roots
+		return tr
+	})
+	defer mgr.close()
+	target := &config.Target{Address: endpoint, ConnectProxy: &config.ConnectProxyConfig{Protocols: []string{config.ConnectProxyH3}}}
+	key := http3ConnectKey(target)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	first, err := mgr.dial(ctx, target, "first.example:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	mgr.mu.Lock()
+	slot := mgr.transports[key][0]
+	mgr.mu.Unlock()
+	server := <-servers
+	go server.Shutdown(ctx)
+	nextCtx, cancelNext := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancelNext()
+	next, err := mgr.dial(nextCtx, target, "next.example:443")
+	if next != nil {
+		next.Close()
+	}
+	if seq := slot.setupFlights.snapshot().sequence; seq != 2 || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected timed-out redial, got %d dials, %v", seq, err)
+	}
+	mgr.mu.Lock()
+	limit, learned := slot.limit, mgr.learnedStreamLimits[key]
+	mgr.mu.Unlock()
+	if limit != http3ConnectStreamsPerTransport || learned != 0 || errors.Is(err, errConnectProxyProtocolCapacity) {
+		t.Fatalf("mistook a redial for stream exhaustion: limit %d, learned %d, error %v", limit, learned, err)
+	}
+	assertConnectTunnelEcho(t, first, "after GOAWAY")
+}

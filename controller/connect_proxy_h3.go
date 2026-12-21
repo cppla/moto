@@ -59,6 +59,7 @@ type http3ConnectTransportSlot struct {
 	cancelSetup    context.CancelFunc
 	closeOnce      sync.Once
 	closeRequested atomic.Bool
+	preserveFIN    atomic.Bool // a successful upload may still have unacknowledged bytes
 	physicalMu     sync.Mutex
 	physicalConns  map[*quic.Conn]struct{}
 	setupWaiters   map[*http3SetupWaiter]struct{} // guarded by manager.mu
@@ -130,9 +131,8 @@ type http3SetupDeadlineContextKey struct{}
 
 type http3SetupRetryKey struct{}
 
-// The pinned transport inherits cancellation from its first request even
-// while other requests are waiting. The local transport detaches the dial
-// and cancels it only when the last waiter leaves or the transport closes.
+// Distinguish individual CONNECT cancellation from the transport canceling
+// its shared dial. Older transports can pass the first request context through.
 var errHTTP3RequestCanceled = fmt.Errorf("HTTP/3 request canceled: %w", context.Canceled)
 
 func http3DialAbandoned(ctx context.Context) bool {
@@ -147,7 +147,7 @@ type http3SetupWaiter struct {
 // Only an ordinary, still-pending CONNECT can trigger a second physical dial.
 // Pick the longest remaining budget so a second short waiter cannot starve
 // the others. Never switch slots or re-enter the pool behind a rule drain.
-func (manager *http3ConnectManager) replacementSetupContext(key http3ConnectTransportKey, slot *http3ConnectTransportSlot) context.Context {
+func (manager *http3ConnectManager) replacementSetupContext(base context.Context, key http3ConnectTransportKey, slot *http3ConnectTransportSlot) context.Context {
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
 	if manager.retired || slot.lifecycle != http3TransportServing || slot.closeRequested.Load() || !manager.containsSlotLocked(key, slot) {
@@ -172,7 +172,7 @@ func (manager *http3ConnectManager) replacementSetupContext(key http3ConnectTran
 	if best == nil {
 		return nil
 	}
-	return withHTTP3SetupDeadline(context.Background(), best)
+	return withHTTP3SetupDeadline(base, best)
 }
 
 type http3SetupFlight struct {
@@ -229,6 +229,7 @@ type http3ConnectManager struct {
 	newTransport         func(http3ConnectTransportKey, context.Context) *http3.Transport
 	dialCtx              context.Context
 	cancelDials          context.CancelFunc
+	drains               sync.WaitGroup
 	streamsPerTransport  int
 	maxTransportsPerKey  int
 	retired              bool
@@ -315,16 +316,22 @@ func newHTTP3ConnectTransportWithResolver(
 		transport.QUICConfig.MaxConnectionReceiveWindow = 27 << 20
 		cfg.ReserveConnectionWindowIncrease()
 	}
-	// quic-go coalesces the first connection setup per proxy host. Its default
-	// dial inherits the first request's context, so canceling one Boost loser can
-	// otherwise abort the shared handshake for unrelated callers. Parent the
-	// physical dial to the routing generation while copying only the attempt's
-	// absolute setup deadline; individual stream contexts still cancel their own
-	// requests immediately and established tunnels remain detached.
+	// The slot owns setup, but quic-go also cancels the shared dial when
+	// its last waiter leaves. Forward that cancellation through both DNS
+	// and QUIC so a later request can promptly start a new physical dial.
 	transport.Dial = func(requestCtx context.Context, address string, tlsConfig *tls.Config, quicConfig *quic.Config) (*quic.Conn, error) {
 		deadline := http3SetupDeadline(requestCtx, time.Now())
 		dialCtx, cancel := context.WithDeadline(owner, deadline)
 		defer cancel()
+		stop := context.AfterFunc(requestCtx, func() {
+			if http3DialAbandoned(requestCtx) {
+				cancel()
+			}
+		})
+		defer stop()
+		if http3DialAbandoned(requestCtx) {
+			return nil, requestCtx.Err()
+		}
 		resolved, err := resolveHTTP3DialAddress(dialCtx, resolver, address)
 		if err != nil {
 			return nil, err
@@ -356,10 +363,10 @@ func withHTTP3SetupDeadline(base, attempt context.Context) context.Context {
 	if rule, ok := connectProxyRuleNameFromContext(attempt); ok {
 		base = withConnectProxyRuleName(base, rule)
 	}
-	if deadline, ok := attempt.Deadline(); ok {
-		return context.WithValue(base, http3SetupDeadlineContextKey{}, deadline)
-	}
-	return base
+	// A replacement can have no caller deadline. Mask the expired
+	// first budget while retaining the transport's cancellation signal.
+	deadline, _ := attempt.Deadline()
+	return context.WithValue(base, http3SetupDeadlineContextKey{}, deadline)
 }
 
 func http3SetupDeadlineFromContext(ctx context.Context) (time.Time, bool) {
@@ -500,11 +507,11 @@ func instrumentHTTP3SetupFlights(
 		if !expired || http3DialAbandoned(ctx) {
 			return connection, err
 		}
-		replacement, _ := ctx.Value(http3SetupRetryKey{}).(func() context.Context)
+		replacement, _ := ctx.Value(http3SetupRetryKey{}).(func(context.Context) context.Context)
 		if replacement == nil {
 			return connection, err
 		}
-		next := replacement()
+		next := replacement(ctx)
 		if next == nil || http3DialAbandoned(ctx) {
 			return connection, err
 		}
@@ -725,7 +732,7 @@ func (manager *http3ConnectManager) releaseTransport(
 	}
 	manager.mu.Unlock()
 	if closeSlot != nil {
-		closeSlot.close()
+		manager.closeIdleTransport(closeSlot)
 	}
 }
 
@@ -765,7 +772,7 @@ func (manager *http3ConnectManager) retire() {
 	manager.mu.Unlock()
 	stopHTTP3Sampler(samplerCancel, samplerDone)
 	for _, slot := range closeSlots {
-		slot.close()
+		manager.closeIdleTransport(slot)
 	}
 }
 
@@ -864,20 +871,32 @@ func (manager *http3ConnectManager) dialWithCandidateRetrySource(
 	}
 
 	requestReader, requestWriter := io.Pipe()
+	uploadDone := make(chan struct{})
 	streamBase := withHTTP3SetupDeadline(context.Background(), ctx)
 	if sharedSetup {
-		streamBase = context.WithValue(streamBase, http3SetupRetryKey{}, func() context.Context {
-			return manager.replacementSetupContext(key, transportSlot)
+		streamBase = context.WithValue(streamBase, http3SetupRetryKey{}, func(base context.Context) context.Context {
+			return manager.replacementSetupContext(base, key, transportSlot)
 		})
 	}
 	streamCtx, cancelRequest := context.WithCancelCause(streamBase)
 	cancelStream := func() { cancelRequest(errHTTP3RequestCanceled) }
 	streamCtx = httptrace.WithClientTrace(streamCtx, &httptrace.ClientTrace{
+		GetConn: func(string) {
+			// A GOAWAY can retry the same CONNECT on a fresh connection.
+			// Only the current attempt can be waiting for stream credit.
+			gotConnection.Store(false)
+			wroteHeaders.Store(false)
+		},
 		GotConn: func(httptrace.GotConnInfo) {
 			gotConnection.Store(true)
 		},
 		WroteHeaders: func() {
 			wroteHeaders.Store(true)
+		},
+		WroteRequest: func(httptrace.WroteRequestInfo) {
+			// The pipe is not replayable. A retry before opening a stream
+			// never starts an upload or calls WroteRequest.
+			close(uploadDone)
 		},
 	})
 	// Stop forwarding cancellation as soon as the tunnel is established.
@@ -1011,6 +1030,10 @@ func (manager *http3ConnectManager) dialWithCandidateRetrySource(
 		manager.unregisterHTTP3Tunnel(transportSlot, tunnelStats)
 		releaseTransport()
 	}
+	conn.finishUpload = func() {
+		transportSlot.preserveFIN.Store(true)
+		manager.finishHTTP3Upload(uploadDone, cancelStream, conn.release)
+	}
 	tunnelStats.fastFail = func() bool {
 		_, closed := conn.closeWithCause(errHTTP3TunnelFastFailed)
 		return closed
@@ -1047,17 +1070,20 @@ func (manager *http3ConnectManager) close() {
 	for _, slot := range closeSlots {
 		slot.close()
 	}
+	manager.drains.Wait()
 }
 
 type http3TunnelConn struct {
-	reader     io.ReadCloser
-	writer     *io.PipeWriter
-	cancel     context.CancelFunc
-	release    func()
-	remoteAddr net.Addr
-	closeOnce  sync.Once
-	fastFailed atomic.Bool
-	stats      *http3TunnelStats
+	reader               io.ReadCloser
+	writer               *io.PipeWriter
+	cancel               context.CancelFunc
+	release              func()
+	finishUpload         func()
+	readEOF, writeClosed atomic.Bool
+	remoteAddr           net.Addr
+	closeOnce            sync.Once
+	fastFailed           atomic.Bool
+	stats                *http3TunnelStats
 }
 
 func (conn *http3TunnelConn) http3RuleProbationBinding() (http3RuleProbationBinding, bool) {
@@ -1075,6 +1101,9 @@ func (conn *http3TunnelConn) Read(buffer []byte) (int, error) {
 	conn.stats.beginRead()
 	read, err := conn.reader.Read(buffer)
 	conn.stats.finishRead(read)
+	if err == io.EOF {
+		conn.readEOF.Store(true)
+	}
 	if err != nil && conn.fastFailed.Load() {
 		return read, errHTTP3TunnelFastFailed
 	}
@@ -1095,7 +1124,11 @@ func (conn *http3TunnelConn) CloseWrite() error {
 	if conn.writer == nil {
 		return nil
 	}
-	return conn.writer.Close()
+	if err := conn.writer.Close(); err != nil {
+		return err
+	}
+	conn.writeClosed.Store(true)
+	return nil
 }
 
 func (conn *http3TunnelConn) Close() error {
@@ -1111,7 +1144,8 @@ func (conn *http3TunnelConn) closeWithCause(cause error) (error, bool) {
 		if cause != nil {
 			conn.fastFailed.Store(true)
 		}
-		if conn.cancel != nil {
+		graceful := cause == nil && conn.finishUpload != nil && conn.readEOF.Load() && conn.writeClosed.Load()
+		if !graceful && conn.cancel != nil {
 			conn.cancel()
 		}
 		if conn.writer != nil {
@@ -1126,7 +1160,9 @@ func (conn *http3TunnelConn) closeWithCause(cause error) (error, bool) {
 				closeErr = err
 			}
 		}
-		if conn.release != nil {
+		if graceful {
+			conn.finishUpload()
+		} else if conn.release != nil {
 			conn.release()
 		}
 	})

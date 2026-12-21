@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"time"
 
 	"github.com/apernet/quic-go"
 )
@@ -37,12 +38,17 @@ func (slot *http3ConnectTransportSlot) ownPhysicalConnection(connection *quic.Co
 	return true
 }
 
-func (slot *http3ConnectTransportSlot) closePhysicalConnections() {
-	slot.physicalMu.Lock()
+func (slot *http3ConnectTransportSlot) physicalConnectionsLocked() []*quic.Conn {
 	connections := make([]*quic.Conn, 0, len(slot.physicalConns))
 	for connection := range slot.physicalConns {
 		connections = append(connections, connection)
 	}
+	return connections
+}
+
+func (slot *http3ConnectTransportSlot) closePhysicalConnections() {
+	slot.physicalMu.Lock()
+	connections := slot.physicalConnectionsLocked()
 	clear(slot.physicalConns)
 	slot.physicalMu.Unlock()
 	for _, connection := range connections {
@@ -78,4 +84,69 @@ func (manager *http3ConnectManager) drainHTTP3ErroredTransport(key http3ConnectT
 		slot.lifecycle = http3TransportDraining
 	}
 	manager.mu.Unlock()
+}
+
+// Bound each phase of a clean close. A stalled upload must not reserve a
+// stream forever, and a retired connection must not live on keepalives.
+const http3CloseGracePeriod = time.Second
+
+// startCloseDrain registers work while holding the same lock that close
+// acquires after canceling dialCtx. No new drain can race the final Wait.
+func (manager *http3ConnectManager) startCloseDrain(run func(context.Context)) bool {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	if manager.dialCtx == nil || manager.dialCtx.Err() != nil {
+		return false
+	}
+	manager.drains.Go(func() {
+		ctx, cancel := context.WithTimeout(manager.dialCtx, http3CloseGracePeriod)
+		defer cancel()
+		run(ctx)
+	})
+	return true
+}
+
+// CloseWrite only hands EOF to the pipe. Keep the reservation until the
+// copier has handed the last bytes to QUIC. Even then canceling the request
+// could race the copier's deferred FIN, so only cancel on timeout or shutdown.
+func (manager *http3ConnectManager) finishHTTP3Upload(done <-chan struct{}, cancel, release func()) {
+	select {
+	case <-done:
+		release()
+		return
+	default:
+	}
+	if !manager.startCloseDrain(func(ctx context.Context) {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			cancel()
+		}
+		release()
+	}) {
+		cancel()
+		release()
+	}
+}
+
+// Only a slot removed from the pool with no users can wait for all streams.
+// Explicit shutdown and forced termination bypass this path.
+func (manager *http3ConnectManager) closeIdleTransport(slot *http3ConnectTransportSlot) {
+	if slot.preserveFIN.Load() && manager.startCloseDrain(func(ctx context.Context) {
+		defer slot.close()
+		slot.physicalMu.Lock()
+		connections := slot.physicalConnectionsLocked()
+		slot.physicalMu.Unlock()
+		for _, conn := range connections {
+			select {
+			case <-conn.OutgoingBidirectionalStreamsDone():
+			case <-conn.Context().Done():
+			case <-ctx.Done():
+				return
+			}
+		}
+	}) {
+		return
+	}
+	slot.close()
 }

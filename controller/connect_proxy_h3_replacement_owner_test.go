@@ -87,7 +87,12 @@ func TestHTTP3SharedSetupReplacementOwner(t *testing.T) {
 					synctest.Wait()
 					return result
 				}
-				firstCtx, cancelFirst := context.WithTimeout(t.Context(), short)
+				budget := short
+				if tc.abandonFirst {
+					// The successor cannot afford to wait out the original DNS timeout.
+					budget = 3 * time.Second
+				}
+				firstCtx, cancelFirst := context.WithTimeout(t.Context(), budget)
 				defer cancelFirst()
 				if tc.probeFirst {
 					firstCtx = withHTTP3ManagedProbe(firstCtx)
@@ -104,8 +109,12 @@ func TestHTTP3SharedSetupReplacementOwner(t *testing.T) {
 				nextCtx, cancelNext := context.WithTimeout(t.Context(), time.Second)
 				defer cancelNext()
 				next := start(nextCtx)
-				if got := calls.Load(); got != 1 {
-					t.Fatalf("before first timeout: got %d physical dials, want 1", got)
+				wantStarted := int32(1)
+				if tc.abandonFirst {
+					wantStarted = 2
+				}
+				if got := calls.Load(); got != wantStarted {
+					t.Errorf("before first timeout: got %d physical dials, want %d", got, wantStarted)
 				}
 				if !tc.abandonFirst {
 					<-first
@@ -123,4 +132,56 @@ func TestHTTP3SharedSetupReplacementOwner(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestHTTP3AbandonedReplacementCancelsDNS(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dials := make(chan context.Context, 2)
+		resolver := h3SetupOwnerResolver(func(ctx context.Context) error {
+			dials <- ctx
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		manager := newHTTP3ConnectManager(func(key http3ConnectTransportKey, owner context.Context) *http3.Transport {
+			return newHTTP3ConnectTransportWithResolver(key, owner, resolver)
+		})
+		defer manager.close()
+		target := &config.Target{Address: "proxy.example:443", ConnectProxy: &config.ConnectProxyConfig{Protocols: []string{config.ConnectProxyH3}}}
+		start := func(ctx context.Context) <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				_, err := manager.dial(ctx, target, "destination.example:443")
+				done <- err
+			}()
+			synctest.Wait()
+			return done
+		}
+
+		short, cancelShort := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancelShort()
+		long, cancelLong := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancelLong()
+		first := start(short)
+		shared := <-dials
+		second := start(long)
+		if err := <-first; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if len(dials) != 1 || !errors.Is(shared.Err(), context.DeadlineExceeded) {
+			t.Fatal("live second caller did not receive a replacement dial")
+		}
+		replacement := <-dials
+		if replacement.Err() != nil {
+			t.Fatal("short caller canceled the live replacement")
+		}
+		cancelLong()
+		if err := <-second; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if !errors.Is(replacement.Err(), context.Canceled) {
+			t.Fatalf("replacement DNS still running after its last waiter left: %v", replacement.Err())
+		}
+	})
 }

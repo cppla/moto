@@ -1096,6 +1096,10 @@ func (manager *connectProxyManager) close() {
 		manager.h2.closeIdle()
 	}
 	if manager != nil && manager.h3 != nil {
+		// The last generation lease can be released just after a clean
+		// CONNECT close. Join its bounded upload and FIN drains before
+		// shutting down the pool, which cancels them immediately.
+		manager.h3.drains.Wait()
 		manager.h3.close()
 	}
 }

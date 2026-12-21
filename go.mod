@@ -7,7 +7,7 @@ replace github.com/refraction-networking/utls => github.com/cppla/utls v0.0.0-20
 
 // Preserve QUIC CRYPTO offsets and buffer ownership across HelloRetryRequest.
 // Session resumption remains disabled in Moto's production transports.
-replace github.com/apernet/quic-go => github.com/cppla/quic-go v0.63.1-0.20261221081657-4cdbb12be36e
+replace github.com/apernet/quic-go => github.com/cppla/quic-go v0.63.1-0.20261221085126-713ba981dd54
 
 require (
 	github.com/apernet/quic-go v0.63.1-0.20261004180939-a10df75c260c
