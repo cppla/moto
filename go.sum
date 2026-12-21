@@ -1,7 +1,7 @@
-github.com/cppla/quic-go v0.63.1-0.20261219145535-195dbdb824b0 h1:1qPi2wU1Fmr8nej2hPC82WsX9S9+FWTfe0BcaxRKSEs=
-github.com/cppla/quic-go v0.63.1-0.20261219145535-195dbdb824b0/go.mod h1:79Bmk/XoW5lS4ln+4WpD4sHxT31Bpst3QMQG/86Xlgw=
-github.com/cppla/utls v0.0.0-20261219144719-d4b657d4de2a h1:WGHCLS3Vdmho0H3Pfjk8i/DEiMtff0DJW8oL3i6On1E=
-github.com/cppla/utls v0.0.0-20261219144719-d4b657d4de2a/go.mod h1:rc/ctWeKlh9LSk5k90KlSPcwF7P6D31mn/9GI2NAfBI=
+github.com/cppla/quic-go v0.63.1-0.20261221081657-4cdbb12be36e h1:oapJ+ZZ9UmDYVmbBm00R2dmmas8hlIddmSyePnLFpUo=
+github.com/cppla/quic-go v0.63.1-0.20261221081657-4cdbb12be36e/go.mod h1:4TaLfTgH44hlu+bY3JhQBtl3WkbFuGG6FSBcg1mDRSc=
+github.com/cppla/utls v0.0.0-20261221081319-0214c99182d1 h1:RQEBF7AKyeqcTJpOumB/gn2iiSb4fnm7VbGEgkP28aU=
+github.com/cppla/utls v0.0.0-20261221081319-0214c99182d1/go.mod h1:rc/ctWeKlh9LSk5k90KlSPcwF7P6D31mn/9GI2NAfBI=
 github.com/klauspost/compress v1.20.2 h1:v5tiZvm1KGLyg5d5oXdXe3lsSPrbEUiKoXGia//I7Qo=
 github.com/klauspost/compress v1.20.2/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
 github.com/molecule-man/go-brrr v1.2.0 h1:dOJU45BC3Gc2WXoxAW0rgCAgVuu2gruAOGncfieA0Jw=

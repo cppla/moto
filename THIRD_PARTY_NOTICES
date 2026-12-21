@@ -5,9 +5,9 @@ texts are reproduced from the indicated, version-pinned upstream modules.
 
 ===============================================================================
 github.com/apernet/quic-go v0.63.1-0.20261004180939-a10df75c260c
-via github.com/cppla/quic-go v0.63.1-0.20261219145535-195dbdb824b0
+via github.com/cppla/quic-go v0.63.1-0.20261221081657-4cdbb12be36e
 Source baseline: https://github.com/apernet/quic-go/tree/a10df75c260c
-Pinned fork: https://github.com/cppla/quic-go/tree/195dbdb824b0f5fd053d5b003d4af24b97302282
+Pinned fork: https://github.com/cppla/quic-go/tree/4cdbb12be36e0689ae09b9340500aefedf71a4dc
 License: MIT
 Copyright (c) 2016 the quic-go authors & Google, Inc.
 
@@ -97,8 +97,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ===============================================================================
 github.com/refraction-networking/utls, via github.com/cppla/utls
-Pinned fork: d4b657d4de2a10c8565de6162aad205721e18ba8
-Source: https://github.com/cppla/utls/tree/d4b657d4de2a10c8565de6162aad205721e18ba8
+Pinned fork: 0214c99182d1ca61aee1bb5813d10a41a3474de3
+Source: https://github.com/cppla/utls/tree/0214c99182d1ca61aee1bb5813d10a41a3474de3
 License file: LICENSE
 Additional source-file attributions under this license:
 Copyright 2017 Google Inc. All rights reserved.

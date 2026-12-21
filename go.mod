@@ -3,11 +3,11 @@ module moto
 go 1.27.5
 
 // QUIC ClientHello lifecycle compatibility and the Go 1.27.2 TLS security backport.
-replace github.com/refraction-networking/utls => github.com/cppla/utls v0.0.0-20261219144719-d4b657d4de2a
+replace github.com/refraction-networking/utls => github.com/cppla/utls v0.0.0-20261221081319-0214c99182d1
 
 // Preserve QUIC CRYPTO offsets and buffer ownership across HelloRetryRequest.
 // Session resumption remains disabled in Moto's production transports.
-replace github.com/apernet/quic-go => github.com/cppla/quic-go v0.63.1-0.20261219145535-195dbdb824b0
+replace github.com/apernet/quic-go => github.com/cppla/quic-go v0.63.1-0.20261221081657-4cdbb12be36e
 
 require (
 	github.com/apernet/quic-go v0.63.1-0.20261004180939-a10df75c260c
