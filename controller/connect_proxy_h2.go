@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -24,6 +25,7 @@ const (
 	http2ConnectPingTimeout         = 10 * time.Second
 	http2ConnectTLSHandshakeTimeout = 3 * time.Second
 	http2ConnectMaxResponseHeaders  = 16 << 10
+	http2UploadCloseGracePeriod     = time.Second
 )
 
 type http2ConnectTransportKey struct {
@@ -229,6 +231,7 @@ func (manager *http2ConnectManager) dialOnce(ctx context.Context, target *config
 	transport, releaseTransport := manager.acquireTransport(key)
 
 	requestReader, requestWriter := io.Pipe()
+	upload := &http2UploadBody{PipeReader: requestReader, done: make(chan struct{})}
 	streamCtx, cancelStream := context.WithCancel(context.Background())
 	deadline, _ := ctx.Deadline()
 	setupWaiter := &http2SetupWaiter{deadline: deadline}
@@ -244,7 +247,7 @@ func (manager *http2ConnectManager) dialOnce(ctx context.Context, target *config
 		URL:           &url.URL{Scheme: "https", Host: target.Address},
 		Host:          destination,
 		Header:        make(http.Header),
-		Body:          requestReader,
+		Body:          upload,
 		ContentLength: -1,
 	}
 	request = request.WithContext(streamCtx)
@@ -320,6 +323,7 @@ func (manager *http2ConnectManager) dialOnce(ctx context.Context, target *config
 	return &http2TunnelConn{
 		reader:     response.Body,
 		writer:     requestWriter,
+		uploadDone: upload.done,
 		cancel:     cancelStream,
 		release:    releaseTransport,
 		remoteAddr: tunnelAddr{network: config.ConnectProxyH2, value: target.Address},
@@ -380,28 +384,74 @@ type tunnelAddr struct {
 func (addr tunnelAddr) Network() string { return addr.network }
 func (addr tunnelAddr) String() string  { return addr.value }
 
-type http2TunnelConn struct {
-	reader     io.ReadCloser
-	writer     *io.PipeWriter
-	cancel     context.CancelFunc
-	release    func()
-	remoteAddr net.Addr
-	closeOnce  sync.Once
+// The transport closes its request body after flushing END_STREAM or
+// abandoning the stream. Closing the writer alone only signals pipe EOF.
+type http2UploadBody struct {
+	*io.PipeReader
+	done chan struct{}
+	once sync.Once
 }
 
-func (conn *http2TunnelConn) Read(buffer []byte) (int, error)  { return conn.reader.Read(buffer) }
+func (body *http2UploadBody) Close() error {
+	err := body.PipeReader.Close()
+	body.once.Do(func() { close(body.done) })
+	return err
+}
+
+type http2TunnelConn struct {
+	reader               io.ReadCloser
+	writer               *io.PipeWriter
+	uploadDone           <-chan struct{}
+	readEOF, writeClosed atomic.Bool
+	cancel               context.CancelFunc
+	release              func()
+	remoteAddr           net.Addr
+	closeOnce            sync.Once
+}
+
+func (conn *http2TunnelConn) Read(buffer []byte) (int, error) {
+	n, err := conn.reader.Read(buffer)
+	if err == io.EOF {
+		conn.readEOF.Store(true)
+	}
+	return n, err
+}
+
 func (conn *http2TunnelConn) Write(buffer []byte) (int, error) { return conn.writer.Write(buffer) }
 
 func (conn *http2TunnelConn) CloseWrite() error {
 	if conn.writer == nil {
 		return nil
 	}
-	return conn.writer.Close()
+	if err := conn.writer.Close(); err != nil {
+		return err
+	}
+	conn.writeClosed.Store(true)
+	return nil
+}
+
+// Canceling the stream or closing the response body can interrupt a final
+// DATA frame waiting for flow control. Keep the transport lease while that
+// write finishes, but never let a stalled peer hold it indefinitely.
+func (conn *http2TunnelConn) waitForUpload() {
+	if conn.uploadDone == nil || !conn.readEOF.Load() || !conn.writeClosed.Load() {
+		return
+	}
+	select {
+	case <-conn.uploadDone:
+		return
+	default:
+	}
+	select {
+	case <-conn.uploadDone:
+	case <-time.After(http2UploadCloseGracePeriod):
+	}
 }
 
 func (conn *http2TunnelConn) Close() error {
 	var closeErr error
 	conn.closeOnce.Do(func() {
+		conn.waitForUpload()
 		if conn.cancel != nil {
 			conn.cancel()
 		}
