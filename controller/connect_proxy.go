@@ -79,13 +79,13 @@ func http3ManagedProbeFromContext(ctx context.Context) bool {
 }
 
 // connectProxyManager owns protocol transports for one routing generation.
-// Protocol order is configuration order, so H3 can fail into H2 without
-// changing normal/boost target selection.
+// Protocol preference is independent of normal/boost target selection.
 type connectProxyManager struct {
 	dialers                map[string]connectProxyDialFunc
 	h2                     *http2ConnectManager
 	h3                     *http3ConnectManager
 	h3FallbackMu           sync.Mutex
+	h2First                map[http2FirstKey]*http2FirstState
 	h3Fallback             map[http3ConnectTransportKey]*http3FallbackState
 	h3Epoch                uint64
 	h3BoostCanaryEpoch     uint64
@@ -221,6 +221,10 @@ func (manager *connectProxyManager) dialForRule(ctx context.Context, rule string
 		}
 	}()
 	protocols := target.ConnectProxy.Protocols
+	order := manager.beginHTTP2First(rule, target)
+	if order.preferH3 {
+		protocols = []string{config.ConnectProxyH3, config.ConnectProxyH2}
+	}
 	for index, protocol := range protocols {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -229,7 +233,10 @@ func (manager *connectProxyManager) dialForRule(ctx context.Context, rule string
 			metricConnectProxyFallback(rule, target.Address, pendingHTTP3FallbackReason)
 			pendingHTTP3FallbackReason = ""
 		}
-		useHTTP3Cooldown := protocol == config.ConnectProxyH3 && protocolAppearsAfter(protocols, index, config.ConnectProxyH2)
+		// Temporary preference must not turn an H2-first target into a
+		// participant in H3-first cooldown or rule recovery.
+		useHTTP3Cooldown := !order.preferH3 && protocol == config.ConnectProxyH3 &&
+			protocolAppearsAfter(protocols, index, config.ConnectProxyH2)
 		var ruleProbeToken uint64
 		if useHTTP3Cooldown {
 			var ruleAllowed bool
@@ -287,7 +294,9 @@ func (manager *connectProxyManager) dialForRule(ctx context.Context, rule string
 		connection, err := dial(attemptCtx, target, destination)
 		setupDuration := time.Since(setupStarted)
 		cancelAttempt()
-		metricConnectProxyAttempt(rule, target.Address, protocol, connectProxyAttemptOutcome(err), setupDuration, true)
+		outcome := connectProxyAttemptOutcome(err)
+		metricConnectProxyAttempt(rule, target.Address, protocol, outcome, setupDuration, true)
+		order.observe(manager, ctx, protocol, outcome, err)
 		if err == nil {
 			if protocol == config.ConnectProxyH3 && ruleProbeToken != 0 {
 				connection = manager.establishHTTP3RuleProbation(rule, target, ruleProbeToken, connection)
@@ -322,12 +331,14 @@ func (manager *connectProxyManager) dialForRule(ctx context.Context, rule string
 				fallbackReachable = true
 			}
 			if connectProxyStatusAllowsProtocolFallback(statusErr.statusCode) && index+1 < len(protocols) {
-				if protocol == config.ConnectProxyH3 && useHTTP3Cooldown {
+				if protocol == config.ConnectProxyH3 {
 					pendingHTTP3FallbackReason = connectProxyStatusFallbackReason(statusErr.statusCode)
-					pendingHTTP3Failure = err
-					pendingHTTP3Token = attemptToken
-					pendingHTTP3ManagedProbe = managedProbe
-					manager.markHTTP3FailurePending(target, attemptToken)
+					if useHTTP3Cooldown {
+						pendingHTTP3Failure = err
+						pendingHTTP3Token = attemptToken
+						pendingHTTP3ManagedProbe = managedProbe
+						manager.markHTTP3FailurePending(target, attemptToken)
+					}
 				}
 				continue
 			}
@@ -338,6 +349,10 @@ func (manager *connectProxyManager) dialForRule(ctx context.Context, rule string
 			// proxy. Retrying them over another protocol could duplicate or bypass
 			// auth, ACL, and rate-limit decisions.
 			return nil, errors.Join(failures...)
+		}
+		if order.preferH3 && protocol == config.ConnectProxyH3 {
+			pendingHTTP3FallbackReason = connectProxyFallbackReason(err)
+			continue
 		}
 		if protocol == config.ConnectProxyH3 && useHTTP3Cooldown &&
 			errors.Is(err, errConnectProxyProtocolCapacity) {
@@ -402,6 +417,9 @@ func connectProxyAttemptOutcome(err error) string {
 }
 
 func connectProxyFallbackReason(err error) string {
+	if errors.Is(err, errConnectProxyProtocolCapacity) {
+		return connectProxyFallbackCapacity
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return connectProxyFallbackTimeout
 	}
