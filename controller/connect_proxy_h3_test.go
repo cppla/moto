@@ -929,18 +929,23 @@ func TestHTTP3SharedConnectionDialSurvivesFirstRequestCancellation(t *testing.T)
 
 	dialStarted := make(chan struct{})
 	releaseDial := make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseDial) })
+	var attempts atomic.Int32
 	manager := newHTTP3ConnectManager(func(key http3ConnectTransportKey, owner context.Context) *http3.Transport {
 		transport := newHTTP3ConnectTransportWithOwner(key, owner)
 		transport.TLSClientConfig.RootCAs = roots
 		ownerDial := transport.Dial
 		transport.Dial = func(ctx context.Context, address string, tlsConfig *tls.Config, quicConfig *quic.Config) (*quic.Conn, error) {
-			close(dialStarted)
+			if attempts.Add(1) == 1 {
+				close(dialStarted)
+			}
 			<-releaseDial
 			return ownerDial(ctx, address, tlsConfig, quicConfig)
 		}
 		return transport
 	})
 	defer manager.close()
+	defer release()
 	target := &config.Target{
 		Address: endpoint,
 		ConnectProxy: &config.ConnectProxyConfig{
@@ -959,25 +964,27 @@ func TestHTTP3SharedConnectionDialSurvivesFirstRequestCancellation(t *testing.T)
 		}
 		firstResult <- err
 	}()
-	<-dialStarted
+	select {
+	case <-dialStarted:
+	case <-firstBase.Done():
+		t.Fatal("shared dial did not start")
+	}
 
 	type dialResult struct {
 		connection net.Conn
 		err        error
 	}
-	secondStarted := make(chan struct{})
 	secondResult := make(chan dialResult, 1)
 	secondCtx, cancelSecond := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancelSecond()
 	go func() {
-		close(secondStarted)
 		connection, err := manager.dial(secondCtx, target, "second.example:443")
 		secondResult <- dialResult{connection: connection, err: err}
 	}()
-	<-secondStarted
-	time.Sleep(10 * time.Millisecond) // let the second RoundTrip join the shared setup
+	// Wait for both manager slots. The companion synctest covers the
+	// precise resolver handoff without depending on a real UDP socket.
+	waitForHTTP3ActiveSlots(t, manager, http3ConnectKey(target), 2)
 	cancelFirst()
-	close(releaseDial)
 
 	select {
 	case err := <-firstResult:
@@ -987,6 +994,7 @@ func TestHTTP3SharedConnectionDialSurvivesFirstRequestCancellation(t *testing.T)
 	case <-time.After(3 * time.Second):
 		t.Fatal("first canceled request did not return")
 	}
+	release()
 	select {
 	case result := <-secondResult:
 		if result.err != nil {
@@ -995,6 +1003,9 @@ func TestHTTP3SharedConnectionDialSurvivesFirstRequestCancellation(t *testing.T)
 		_ = result.connection.Close()
 	case <-time.After(3 * time.Second):
 		t.Fatal("second request did not complete")
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("physical dial attempts = %d, want 1", got)
 	}
 	if got := connectionCount.Load(); got != 1 {
 		t.Fatalf("QUIC connection count = %d, want one shared connection", got)
@@ -1825,6 +1836,8 @@ func startHTTP3ConnectTestServer(
 	return startHTTP3ConnectTestServerWithQUICConfig(t, handler, nil)
 }
 
+type http3TestServerConnKey struct{}
+
 func startHTTP3ConnectTestServerWithQUICConfig(
 	t testing.TB,
 	handler http.Handler,
@@ -1848,9 +1861,9 @@ func startHTTP3ConnectTestServerWithQUICConfig(
 		},
 		QUICConfig: quicConfig,
 		Handler:    handler,
-		ConnContext: func(ctx context.Context, _ *quic.Conn) context.Context {
+		ConnContext: func(ctx context.Context, conn *quic.Conn) context.Context {
 			connectionCount.Add(1)
-			return ctx
+			return context.WithValue(ctx, http3TestServerConnKey{}, conn)
 		},
 	}
 	done := make(chan error, 1)

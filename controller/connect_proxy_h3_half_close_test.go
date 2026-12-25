@@ -33,25 +33,31 @@ func (p *http3LateUploadPeer) CloseWrite() error {
 func (p *http3LateUploadPeer) Close() error { return p.CloseWrite() }
 
 func TestHTTP3RelayResponseFINBeforeLastUpload(t *testing.T) {
+	type acceptedTunnel struct {
+		stream *http3.Stream
+		peer   *quic.Conn
+	}
 	for _, tc := range []struct {
 		name      string
 		window    uint64
 		retire    bool
 		lastLease bool
+		delayRead bool
 	}{
 		{name: "default"},
 		{name: "flow controlled", window: 1024},
 		{name: "retired", retire: true},
+		{name: "read after peer close", retire: true, delayRead: true},
 		{name: "retired and flow controlled", window: 1024, retire: true},
 		{name: "last generation lease", window: 1024, lastLease: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ch := make(chan *http3.Stream, 1)
-			handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			ch := make(chan acceptedTunnel, 1)
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusOK)
 				str := w.(http3.HTTPStreamer).HTTPStream()
 				_ = str.Close()
-				ch <- str
+				ch <- acceptedTunnel{str, r.Context().Value(http3TestServerConnKey{}).(*quic.Conn)}
 			})
 			endpoint, roots, closeServer, _ := startHTTP3ConnectTestServerWithQUICConfig(t, handler, &quic.Config{InitialStreamReceiveWindow: tc.window})
 			defer closeServer()
@@ -69,7 +75,8 @@ func TestHTTP3RelayResponseFINBeforeLastUpload(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer conn.Close()
-			str := <-ch
+			tunnel := <-ch
+			str := tunnel.stream
 			if err := str.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
 				t.Fatal(err)
 			}
@@ -107,6 +114,11 @@ func TestHTTP3RelayResponseFINBeforeLastUpload(t *testing.T) {
 					t.Fatal("generation cleanup overtook a flow-controlled upload")
 				case <-time.After(20 * time.Millisecond):
 				}
+			}
+			if tc.delayRead {
+				// The full upload fits in the initial window. Let QUIC acknowledge it
+				// and process the peer's close before consuming any application bytes.
+				waitHTTP3PhysicalClosed(t, tunnel.peer)
 			}
 			got, err := io.ReadAll(str)
 			if !bytes.Equal(got, payload) || err != nil {

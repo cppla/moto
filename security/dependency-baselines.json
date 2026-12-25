@@ -21,11 +21,11 @@
       "version": "v0.63.1-0.20261004180939-a10df75c260c",
       "replacement": {
         "module": "github.com/cppla/quic-go",
-        "version": "v0.63.1-0.20261221085126-713ba981dd54"
+        "version": "v0.63.1-0.20261225124234-1b1d75089061"
       },
       "advisory": {
         "module": "github.com/quic-go/quic-go",
-        "version": "v0.63.0"
+        "version": "v0.67.0"
       }
     },
     {

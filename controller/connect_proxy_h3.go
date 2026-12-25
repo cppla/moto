@@ -300,7 +300,7 @@ func newHTTP3ConnectTransportWithResolver(
 		},
 		QUICConfig: &quic.Config{
 			ChromeParrot: true,
-			// The pinned QUIC transport-parameter template advertises v1.
+			// Keep Moto on v1 even when the QUIC library also supports v2.
 			Versions:             []quic.Version{quic.Version1},
 			HandshakeIdleTimeout: http3ConnectMaxHandshakeTimeout,
 			MaxIdleTimeout:       http3ConnectIdleTimeout,

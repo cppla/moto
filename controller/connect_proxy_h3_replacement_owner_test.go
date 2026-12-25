@@ -185,3 +185,72 @@ func TestHTTP3AbandonedReplacementCancelsDNS(t *testing.T) {
 		}
 	})
 }
+
+// Use a blocked resolver and the real HTTP/3 transport to distinguish a
+// canceled request from the cancellation of a shared physical connection.
+func TestHTTP3SharedDNSStopsOnlyAfterLastWaiter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan context.Context, 3)
+		var calls atomic.Int32
+		fresh := errors.New("fresh resolution")
+		resolver := h3SetupOwnerResolver(func(ctx context.Context) error {
+			if calls.Add(1) > 1 {
+				return fresh
+			}
+			started <- ctx
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		manager := newHTTP3ConnectManager(func(key http3ConnectTransportKey, owner context.Context) *http3.Transport {
+			return newHTTP3ConnectTransportWithResolver(key, owner, resolver)
+		})
+		defer manager.close()
+		target := &config.Target{Address: "proxy.example:443", ConnectProxy: &config.ConnectProxyConfig{Protocols: []string{config.ConnectProxyH3}}}
+		request := func(ctx context.Context) <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				conn, err := manager.dial(ctx, target, "destination.example:443")
+				if conn != nil {
+					conn.Close()
+				}
+				done <- err
+			}()
+			synctest.Wait()
+			return done
+		}
+		ctx1, cancel1 := context.WithCancel(t.Context())
+		defer cancel1()
+		ctx2, cancel2 := context.WithCancel(t.Context())
+		defer cancel2()
+		first := request(ctx1)
+		shared := <-started
+		second := request(ctx2)
+		if calls.Load() != 1 {
+			t.Fatalf("got %d concurrent DNS lookups", calls.Load())
+		}
+		cancel1()
+		if err := <-first; !errors.Is(err, context.Canceled) {
+			t.Fatalf("first waiter: %v", err)
+		}
+		synctest.Wait()
+		if shared.Err() != nil || calls.Load() != 1 {
+			t.Fatal("physical lookup was interrupted while still shared")
+		}
+		select {
+		case err := <-second:
+			t.Fatalf("second waiter returned too soon: %v", err)
+		default:
+		}
+		cancel2()
+		if err := <-second; !errors.Is(err, context.Canceled) {
+			t.Fatalf("second waiter: %v", err)
+		}
+		synctest.Wait()
+		if !errors.Is(shared.Err(), context.Canceled) {
+			t.Fatalf("abandoned lookup: %v", shared.Err())
+		}
+		if err := <-request(t.Context()); !errors.Is(err, fresh) || calls.Load() != 2 {
+			t.Fatalf("next dial: %v, lookups=%d", err, calls.Load())
+		}
+	})
+}

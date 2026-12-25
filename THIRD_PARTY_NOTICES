@@ -5,9 +5,10 @@ texts are reproduced from the indicated, version-pinned upstream modules.
 
 ===============================================================================
 github.com/apernet/quic-go v0.63.1-0.20261004180939-a10df75c260c
-via github.com/cppla/quic-go v0.63.1-0.20261221085126-713ba981dd54
-Source baseline: https://github.com/apernet/quic-go/tree/a10df75c260c
-Pinned fork: https://github.com/cppla/quic-go/tree/713ba981dd54911e1b3120104d7bd7ebf1dfe1a7
+via github.com/cppla/quic-go v0.63.1-0.20261225124234-1b1d75089061
+Original module: https://github.com/apernet/quic-go/tree/a10df75c260c
+Source port: https://github.com/quic-go/quic-go/tree/v0.67.0
+Pinned fork: https://github.com/cppla/quic-go/tree/1b1d750890615297fb23d4a7cd3807da32a85c59
 License: MIT
 Copyright (c) 2016 the quic-go authors & Google, Inc.
 

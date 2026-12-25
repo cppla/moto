@@ -7,12 +7,15 @@ for these three managed dependencies:
 | Moto dependency | Compiled source | Original advisory query |
 | --- | --- | --- |
 | `github.com/refraction-networking/utls` | Exact `github.com/cppla/utls` replacement | Original uTLS require version |
-| `github.com/apernet/quic-go` | Exact `github.com/cppla/quic-go` replacement | Official `github.com/quic-go/quic-go v0.63.0` source baseline |
+| `github.com/apernet/quic-go` | Exact `github.com/cppla/quic-go` replacement | Official `github.com/quic-go/quic-go v0.67.0` source baseline |
 | `golang.org/x/net` | Module plus the pinned HTTP/2 and helper copies under `internal/` | Pinned `golang.org/x/net` source version |
 
-The QUIC baseline is the official source lineage of apernet commit
-`a10df75c260cee8161f3261d63a37bd125a6bb2a`, not a fork pseudo-version. The copied
-HTTP/2 packages are also invisible under their original package identities to a
+The require line preserves the original apernet identity at commit
+`a10df75c260cee8161f3261d63a37bd125a6bb2a`. The pinned fork incorporates
+[upstream v0.67.0](https://github.com/quic-go/quic-go/tree/a5535ff8c5dc8ebbd030f62134720f7cbab85353)
+while retaining shared-dial cancellation, early receive credit and the optional
+one-time window reserve. Review both the port and the retained fork patches.
+The copied HTTP/2 packages are also invisible under their original package identities to a
 normal module-path-based scan. Review relevant Go TLS security fixes as well:
 upgrading the Go toolchain does not update the `crypto/tls` code copied into
 uTLS. The current uTLS fork includes the Go 1.27.2 TLS security backport; each
