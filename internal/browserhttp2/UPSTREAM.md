@@ -37,6 +37,13 @@ For a streaming CONNECT with no response headers, a graceful GOAWAY whose
 last stream ID excludes the request reports `ErrUnprocessedConnect`. Moto
 can then retry setup once with a fresh pipe within the original deadline.
 
+For a timed-out streaming CONNECT on a reused connection, `connect_timeout.go`
+can suspend new reservations while the existing reset PING is unanswered.
+This requires both a timely header write and independent confirmation of
+silence on the same caller's fallback. Receiving a PING ACK, HEADERS or DATA
+detaches the confirmation, including any that arrive late. This adds no
+frames and leaves existing streams and reservations alone.
+
 Streaming CONNECT requests cap the outgoing body scratch buffer at 32 KiB,
 matching Moto's maximum write into the request pipe. The peer's smaller
 frame limit still applies. Other requests retain the 512 KiB upper bound.

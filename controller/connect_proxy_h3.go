@@ -140,8 +140,8 @@ func http3DialAbandoned(ctx context.Context) bool {
 }
 
 type http3SetupWaiter struct {
-	ctx                         context.Context
-	gotConnection, wroteHeaders *atomic.Bool
+	ctx context.Context
+	*http3SetupTrace
 }
 
 // Only an ordinary, still-pending CONNECT can trigger a second physical dial.
@@ -561,6 +561,13 @@ func resolveHTTP3DialAddress(ctx context.Context, resolver http3AddressResolver,
 	return net.JoinHostPort(resolvedHost, portText), nil
 }
 
+func (manager *http3ConnectManager) transportLimitLocked() int {
+	if manager.maxTransportsPerKey > 0 {
+		return manager.maxTransportsPerKey
+	}
+	return http3ConnectMaxTransportsPerKey
+}
+
 func (manager *http3ConnectManager) acquireTransport(
 	key http3ConnectTransportKey,
 ) (*http3.Transport, *http3ConnectTransportSlot, func(), error) {
@@ -572,10 +579,7 @@ func (manager *http3ConnectManager) acquireTransport(
 	if learned := manager.learnedStreamLimits[key]; learned > 0 && learned < streamsPerTransport {
 		streamsPerTransport = learned
 	}
-	maxTransports := manager.maxTransportsPerKey
-	if maxTransports <= 0 {
-		maxTransports = http3ConnectMaxTransportsPerKey
-	}
+	maxTransports := manager.transportLimitLocked()
 	var selected *http3ConnectTransportSlot
 	for _, slot := range manager.transports[key] {
 		if slot == nil {
@@ -847,8 +851,8 @@ func (manager *http3ConnectManager) dialWithCandidateRetrySource(
 		return nil, err
 	}
 	managedProbe := http3ManagedProbeFromContext(ctx)
-	var gotConnection, wroteHeaders atomic.Bool
-	waiter := &http3SetupWaiter{ctx: ctx, gotConnection: &gotConnection, wroteHeaders: &wroteHeaders}
+	trace := new(http3SetupTrace)
+	waiter := &http3SetupWaiter{ctx: ctx, http3SetupTrace: trace}
 	manager.mu.Lock()
 	candidateAttempt := transportSlot.lifecycle == http3TransportWarming
 	selectedLifecycle := transportSlot.lifecycle
@@ -859,6 +863,7 @@ func (manager *http3ConnectManager) dialWithCandidateRetrySource(
 	sharedSetup := !manager.retired && selectedLifecycle == http3TransportServing && retrySource == nil && !http3RuleProbationFromContext(ctx)
 	ordinarySetup := sharedSetup && !managedProbe
 	if ordinarySetup {
+		trace.startLocked(ctx, transportSlot)
 		if transportSlot.setupWaiters == nil {
 			transportSlot.setupWaiters = make(map[*http3SetupWaiter]struct{})
 		}
@@ -881,18 +886,11 @@ func (manager *http3ConnectManager) dialWithCandidateRetrySource(
 	streamCtx, cancelRequest := context.WithCancelCause(streamBase)
 	cancelStream := func() { cancelRequest(errHTTP3RequestCanceled) }
 	streamCtx = httptrace.WithClientTrace(streamCtx, &httptrace.ClientTrace{
-		GetConn: func(string) {
-			// A GOAWAY can retry the same CONNECT on a fresh connection.
-			// Only the current attempt can be waiting for stream credit.
-			gotConnection.Store(false)
-			wroteHeaders.Store(false)
-		},
+		GetConn: trace.getConn,
 		GotConn: func(httptrace.GotConnInfo) {
-			gotConnection.Store(true)
+			trace.gotConnection.Store(true)
 		},
-		WroteHeaders: func() {
-			wroteHeaders.Store(true)
-		},
+		WroteHeaders: trace.onWroteHeaders,
 		WroteRequest: func(httptrace.WroteRequestInfo) {
 			// The pipe is not replayable. A retry before opening a stream
 			// never starts an upload or calls WroteRequest.
@@ -930,12 +928,18 @@ func (manager *http3ConnectManager) dialWithCandidateRetrySource(
 	if ordinarySetup {
 		manager.mu.Lock()
 		delete(transportSlot.setupWaiters, waiter)
+		drained := err != nil && manager.drainSilentHTTP3Locked(key, transportSlot, waiter)
 		manager.mu.Unlock()
+		if drained {
+			if fallback := connectFallbackFromContext(ctx); fallback != nil {
+				fallback.ConfirmFallbackSilence()
+			}
+		}
 	}
 	if err != nil {
 		setupErr := err
 		callerErr := ctx.Err()
-		if callerErr == nil && sharedSetup && !gotConnection.Load() {
+		if callerErr == nil && sharedSetup && !trace.gotConnection.Load() {
 			// The physical dial and this caller have independent timers.
 			// A replacement dial can fail after our deadline but before
 			// our timer runs. Only live waiters own that failure.
@@ -950,13 +954,13 @@ func (manager *http3ConnectManager) dialWithCandidateRetrySource(
 			// harmless Boost-loser cancellation.
 			setupErr = callerErr
 		}
-		if !gotConnection.Load() && http3SetupFailureGroup(setupErr) == nil {
+		if !trace.gotConnection.Load() && http3SetupFailureGroup(setupErr) == nil {
 			if group := transportSlot.setupFlights.failureGroupAfter(setupFlightSnapshot); group != nil {
 				setupErr = &http3SetupError{cause: setupErr, group: group}
 			}
 		}
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) && gotConnection.Load() &&
-			!wroteHeaders.Load() && manager.noteStreamCreditTimeout(key, transportSlot) {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) && trace.gotConnection.Load() &&
+			!trace.wroteHeaders.Load() && manager.noteStreamCreditTimeout(key, transportSlot) {
 			setupErr = errors.Join(errConnectProxyProtocolCapacity, setupErr)
 		}
 		candidateFailed := false
@@ -964,7 +968,7 @@ func (manager *http3ConnectManager) dialWithCandidateRetrySource(
 		// A stalled replacement handshake must back off or every serial
 		// request selects it again. A canceled hedge or a CONNECT already
 		// waiting for a destination response is inconclusive.
-		if candidateAttempt && (callerErr == nil || callerErr == context.DeadlineExceeded && !gotConnection.Load()) {
+		if candidateAttempt && (callerErr == nil || callerErr == context.DeadlineExceeded && !trace.gotConnection.Load()) {
 			candidateRetrySource, candidateFailed = manager.markHTTP3CandidateFailed(key, transportSlot, setupErr)
 		}
 		if callerErr == nil && ctx.Err() == nil && streamCtx.Err() == nil {

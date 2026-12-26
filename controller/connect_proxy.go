@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"moto/config"
+	xhttp2 "moto/internal/browserhttp2"
 	"moto/utils"
 	"net"
 	"net/http"
@@ -294,6 +295,14 @@ func (manager *connectProxyManager) dialForRule(ctx context.Context, rule string
 		connection, err := dial(attemptCtx, target, destination)
 		setupDuration := time.Since(setupStarted)
 		cancelAttempt()
+		// Only this target's immediate H3 fallback may confirm the H2 reset.
+		// Keep the original deadline error for callers and route accounting.
+		if timeout, ok := err.(*xhttp2.ConnectTimeout); ok {
+			err = timeout.Unwrap()
+			if protocol == config.ConnectProxyH2 && index+1 < len(protocols) && protocols[index+1] == config.ConnectProxyH3 {
+				ctx = context.WithValue(ctx, connectFallbackKey{}, timeout)
+			}
+		}
 		outcome := connectProxyAttemptOutcome(err)
 		metricConnectProxyAttempt(rule, target.Address, protocol, outcome, setupDuration, true)
 		order.observe(manager, ctx, protocol, outcome, err)

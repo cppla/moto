@@ -232,7 +232,8 @@ func (manager *http2ConnectManager) dialOnce(ctx context.Context, target *config
 
 	requestReader, requestWriter := io.Pipe()
 	upload := &http2UploadBody{PipeReader: requestReader, done: make(chan struct{})}
-	streamCtx, cancelStream := context.WithCancel(context.Background())
+	streamCtx, cancelRequest := context.WithCancelCause(context.Background())
+	cancelStream := func() { cancelRequest(context.Canceled) }
 	deadline, _ := ctx.Deadline()
 	setupWaiter := &http2SetupWaiter{deadline: deadline}
 	streamCtx = withHTTP2SetupWaiter(streamCtx, setupWaiter)
@@ -280,7 +281,15 @@ func (manager *http2ConnectManager) dialOnce(ctx context.Context, target *config
 			response, err = result.response, result.err
 		default:
 			setupErr := http2SetupCallerError(setupWaiter, nil, ctx.Err())
-			cancelStream()
+			dialErr := setupErr
+			if setupErr == context.DeadlineExceeded && protocolAppearsAfter(target.ConnectProxy.Protocols, 0, config.ConnectProxyH3) {
+				// Create the token only on timeout. Cleanup may run after the
+				// fallback finishes, so measure from the original deadline.
+				dialErr = &xhttp2.ConnectTimeout{HeaderCutoff: deadline.Add(-connectSilenceWindow)}
+				cancelRequest(dialErr)
+			} else {
+				cancelStream()
+			}
 			_ = requestWriter.CloseWithError(setupErr)
 			_ = requestReader.CloseWithError(setupErr)
 			go func() {
@@ -290,7 +299,7 @@ func (manager *http2ConnectManager) dialOnce(ctx context.Context, target *config
 				}
 				releaseTransport()
 			}()
-			return nil, setupErr
+			return nil, dialErr
 		}
 	}
 	if err != nil {

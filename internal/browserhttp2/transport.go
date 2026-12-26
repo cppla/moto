@@ -249,8 +249,9 @@ type ClientConn struct {
 	// a PING response. This limits the number of requests we'll try to send to a
 	// completely unresponsive connection.
 	pendingResets          int
-	pendingRefund          int  // response bytes awaiting a connection credit refund
-	connectReserveDisabled bool // ordinary request seen or CONNECT reserve already used
+	connectReset           *atomic.Bool // shared by CONNECT resets until the next sign of life
+	pendingRefund          int          // response bytes awaiting a connection credit refund
+	connectReserveDisabled bool         // ordinary request seen or CONNECT reserve already used
 
 	// readBeforeStreamID is the smallest stream ID that has not been followed by
 	// a frame read from the peer. We use this to determine when a request may
@@ -319,8 +320,9 @@ type clientStream struct {
 	reqBodyClosed        chan struct{} // guarded by cc.mu; non-nil on Close, closed when done
 
 	// owned by writeRequest:
-	sentEndStream bool // sent an END_STREAM flag to the peer
-	sentHeaders   bool
+	sentEndStream    bool // sent an END_STREAM flag to the peer
+	sentHeaders      bool
+	connectHeadersAt time.Time
 
 	// owned by clientConnReadLoop:
 	firstByte       bool  // got the first response byte
@@ -632,13 +634,13 @@ func (cc *ClientConn) setGoAway(f *GoAwayFrame) {
 func (cc *ClientConn) canTakeNewRequest() bool {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	return cc.canTakeNewRequestLocked()
+	return cc.canReserveRequestLocked()
 }
 
 func (cc *ClientConn) reserveNewRequest() bool {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	if st := cc.idleStateLocked(); !st.canTakeNewRequest {
+	if !cc.canReserveRequestLocked() {
 		return false
 	}
 	cc.streamsReserved++
@@ -1305,6 +1307,9 @@ func (cs *clientStream) encodeAndWriteHeaders(req *http.Request) error {
 	endStream := !res.HasBody && !res.HasTrailers
 	cs.sentHeaders = true
 	err = cc.writeHeaders(cs.ID, endStream, int(cc.maxFrameSize), hdrs)
+	if err == nil && cs.streamingConnect && cs.ID > 1 {
+		cs.connectHeadersAt = time.Now()
+	}
 	traceWroteHeaders(cs.trace)
 	return err
 }
@@ -1407,6 +1412,7 @@ func (cs *clientStream) cleanupWriteRequest(err error) {
 							ping = true
 						}
 						cc.pendingResets++
+						cc.noteConnectResetLocked(cs)
 					}
 					cc.mu.Unlock()
 				}
@@ -2537,6 +2543,7 @@ func (rl *clientConnReadLoop) streamByIDLocked(id uint32, headerOrData bool) *cl
 		// Work around an unfortunate gRPC behavior.
 		// See comment on ClientConn.rstStreamPingsBlocked for details.
 		rl.cc.rstStreamPingsBlocked = false
+		rl.cc.connectReset = nil
 	}
 	rl.cc.readBeforeStreamID = rl.cc.nextStreamID
 	cs := rl.cc.streams[id]
@@ -2768,6 +2775,7 @@ func (rl *clientConnReadLoop) processPing(f *PingFrame) error {
 		if cc.pendingResets > 0 {
 			// See clientStream.cleanupWriteRequest.
 			cc.pendingResets = 0
+			cc.connectReset = nil
 			cc.rstStreamPingsBlocked = true
 			cc.cond.Broadcast()
 		}

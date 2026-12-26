@@ -222,8 +222,25 @@ def transform(path, source):
             "\t\t\t\treturn nil, cs.abortErr\n")
         source = replace_once(source, "\tpendingResets int\n",
             "\tpendingResets int\n"
+            "\tconnectReset *atomic.Bool // shared by CONNECT resets until the next sign of life\n"
             "\tpendingRefund int // response bytes awaiting a connection credit refund\n"
             "\tconnectReserveDisabled bool // ordinary request seen or CONNECT reserve already used\n")
+        source = replace_once(source, "\tsentHeaders   bool\n",
+            "\tsentHeaders   bool\n\tconnectHeadersAt time.Time\n")
+        source = replace_once(source, "\ttraceWroteHeaders(cs.trace)\n",
+            "\tif err == nil && cs.streamingConnect && cs.ID > 1 {\n"
+            "\t\tcs.connectHeadersAt = time.Now()\n\t}\n"
+            "\ttraceWroteHeaders(cs.trace)\n")
+        source = replace_once(source, "\t\t\t\t\t\tcc.pendingResets++\n",
+            "\t\t\t\t\t\tcc.pendingResets++\n\t\t\t\t\t\tcc.noteConnectResetLocked(cs)\n")
+        source = replace_once(source, "\t\t\tcc.pendingResets = 0\n",
+            "\t\t\tcc.pendingResets = 0\n\t\t\tcc.connectReset = nil\n")
+        source = replace_once(source, "\t\trl.cc.rstStreamPingsBlocked = false\n",
+            "\t\trl.cc.rstStreamPingsBlocked = false\n\t\trl.cc.connectReset = nil\n")
+        source = replace_once(source, "\treturn cc.canTakeNewRequestLocked()\n",
+            "\treturn cc.canReserveRequestLocked()\n")
+        source = replace_once(source, "\tif st := cc.idleStateLocked(); !st.canTakeNewRequest {\n",
+            "\tif !cc.canReserveRequestLocked() {\n")
         source = replace_once(source, "\t\t\tn = int(cs.bytesRemain)\n", "")
         source = replace_once(source, "\t\t\treturn int(cs.bytesRemain), err\n",
             "\t\t\t// The pipe consumed the whole read, including the truncated bytes.\n"
