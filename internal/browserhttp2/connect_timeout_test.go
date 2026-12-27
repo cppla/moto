@@ -76,7 +76,7 @@ func TestConnectResetRequiresIndependentSilence(t *testing.T) {
 			f.resetConnect(cause, tc.wroteAt)
 			timeout.ConfirmFallbackSilence()
 			f.checkResets(t, 1, tc.wantPings)
-			if cc.connectReset != nil || !cc.CanTakeNewRequest() || !cc.ReserveNewRequest() {
+			if timeout.ResetProgress() != nil || cc.connectReset != nil || !cc.CanTakeNewRequest() || !cc.ReserveNewRequest() {
 				t.Fatal("inconclusive timeout disabled reuse")
 			}
 		})
@@ -93,6 +93,15 @@ func TestConnectResetSuspendsOnlyNewReservations(t *testing.T) {
 			f.resetConnect(a, a.HeaderCutoff)
 			f.resetConnect(b, b.HeaderCutoff)
 			f.checkResets(t, 2, 1)
+			reset := a.ResetProgress()
+			if reset == nil || reset != b.ResetProgress() || cc.ReserveAfterConnectReset(reset) {
+				t.Fatal("pending reset did not identify one shared, unconfirmed interval")
+			}
+			select {
+			case <-reset:
+				t.Fatal("reset confirmed before progress")
+			default:
+			}
 			if !cc.ReserveNewRequest() {
 				t.Fatal("H2 silence alone disabled reuse")
 			}
@@ -121,13 +130,25 @@ func TestConnectResetSuspendsOnlyNewReservations(t *testing.T) {
 				}
 			}
 			wg.Wait()
-			if !cc.ReserveNewRequest() || cc.connectReset != nil {
+			select {
+			case <-reset:
+			default:
+				t.Fatal("missing progress on shared reset")
+			}
+			other, _ := newConnectResetFixture()
+			if other.cc.ReserveAfterConnectReset(reset) || cc.ReserveAfterConnectReset(nil) {
+				t.Fatal("probe reserved a connection without matching evidence")
+			}
+			if !cc.ReserveAfterConnectReset(reset) || cc.connectReset != nil {
 				t.Fatal("progress did not restore reuse")
 			}
 			// A new stream after recovery starts a separate reset interval.
 			f.data(t, sibling, []byte("live"), 0)
 			c := &ConnectTimeout{HeaderCutoff: time.Now()}
 			f.resetConnect(c, c.HeaderCutoff)
+			if cc.ReserveAfterConnectReset(reset) || c.ResetProgress() == reset {
+				t.Fatal("old evidence outlived a new reset")
+			}
 			b.ConfirmFallbackSilence()
 			if !cc.CanTakeNewRequest() {
 				t.Fatal("late confirmation affected a different reset")

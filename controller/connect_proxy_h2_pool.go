@@ -136,19 +136,33 @@ func newHTTP2ConnectConnPool(template *xhttp2.Transport) *http2ConnectConnPool {
 func (pool *http2ConnectConnPool) GetClientConn(request *http.Request, address string) (*xhttp2.ClientConn, error) {
 	ctx := request.Context()
 	waiter := http2SetupWaiterFromContext(ctx)
+	var progress <-chan struct{}
+	if waiter != nil {
+		progress = waiter.resetProgress
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		pool.mu.Lock()
 		for _, connection := range pool.conns[address] {
-			if connection.ReserveNewRequest() {
-				waiter.waitingOn(nil)
-				pool.reservations[connection]++
-				traceHTTP2ConnectGetConn(ctx, address)
-				pool.mu.Unlock()
-				return connection, nil
+			if progress != nil {
+				if !connection.ReserveAfterConnectReset(progress) {
+					continue
+				}
+			} else if !connection.ReserveNewRequest() {
+				continue
 			}
+			waiter.waitingOn(nil)
+			pool.reservations[connection]++
+			traceHTTP2ConnectGetConn(ctx, address)
+			pool.mu.Unlock()
+			return connection, nil
+		}
+		if progress != nil {
+			// Never start or join a handshake on this speculative path.
+			pool.mu.Unlock()
+			return nil, ErrCircuitOpen
 		}
 		traceHTTP2ConnectGetConn(ctx, address)
 		call := pool.dialing[address]

@@ -212,7 +212,7 @@ func (manager *http2ConnectManager) dial(ctx context.Context, target *config.Tar
 		return nil, errors.New("HTTP/2 CONNECT target is not configured")
 	}
 	connection, err := manager.dialOnce(ctx, target, destination)
-	if !errors.Is(err, xhttp2.ErrUnprocessedConnect) {
+	if !errors.Is(err, xhttp2.ErrUnprocessedConnect) || connectResetProbe(ctx) != nil {
 		return connection, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -235,7 +235,7 @@ func (manager *http2ConnectManager) dialOnce(ctx context.Context, target *config
 	streamCtx, cancelRequest := context.WithCancelCause(context.Background())
 	cancelStream := func() { cancelRequest(context.Canceled) }
 	deadline, _ := ctx.Deadline()
-	setupWaiter := &http2SetupWaiter{deadline: deadline}
+	setupWaiter := &http2SetupWaiter{deadline: deadline, resetProgress: connectResetProbe(ctx)}
 	streamCtx = withHTTP2SetupWaiter(streamCtx, setupWaiter)
 	// Retain only the bounded rule identity on the detached stream context.
 	// x/net passes it to a physical dial when needed; pooled reuse emits no

@@ -13,6 +13,22 @@ const connectSilenceWindow = 900 * time.Millisecond
 
 type connectFallbackKey struct{}
 
+type connectResetProbeKey struct{}
+
+func connectResetProbe(ctx context.Context) <-chan struct{} {
+	progress, _ := ctx.Value(connectResetProbeKey{}).(<-chan struct{})
+	return progress
+}
+
+// Preserve the reset identity only for a failed H2 stream followed by a
+// timed-out H3 fallback. A status, capacity error or cancellation is distinct.
+type connectResetTimeout struct {
+	error
+	progress <-chan struct{}
+}
+
+func (e *connectResetTimeout) Unwrap() error { return e.error }
+
 func connectFallbackFromContext(ctx context.Context) *xhttp2.ConnectTimeout {
 	fallback, _ := ctx.Value(connectFallbackKey{}).(*xhttp2.ConnectTimeout)
 	return fallback

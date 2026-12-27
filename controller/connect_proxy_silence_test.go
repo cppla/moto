@@ -170,7 +170,9 @@ func (p *silentReplyPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 // Keep one tunnel on each old connection to verify that neither is torn down.
 func TestConnectProxySilentFallbackRecoversOnNextRequest(t *testing.T) {
 	var stalled atomic.Bool
+	var lastConnect atomic.Uint64
 	peer := newHTTP2FrameTestProxy(t, 0, func(id uint64, _ *xhttp2.MetaHeadersFrame, _ *xhttp2.Framer) (bool, error) {
+		lastConnect.Store(id)
 		return id == 1 && stalled.Load(), nil
 	})
 	h2 := newHTTP2ConnectManager(func(key http2ConnectTransportKey) *xhttp2.Transport {
@@ -222,6 +224,10 @@ func TestConnectProxySilentFallbackRecoversOnNextRequest(t *testing.T) {
 	if id := receiveHTTP2PingTestEvent(t, peer.droppedPings, "reset PING"); id != 1 {
 		t.Fatalf("reset PING on connection %d", id)
 	}
+	failure, ok := errors.AsType[*connectResetTimeout](connectProxyRouteObservationError(err))
+	if !ok || failure.progress == nil || resetHasProgress(failure.progress) {
+		t.Fatalf("missing or premature reset evidence: %v", err)
+	}
 	stalled.Store(false)
 	udp.drop.Store(false)
 	assertHTTP2PingTestEcho(t, dial(manager.dial), "new H2")
@@ -229,6 +235,19 @@ func TestConnectProxySilentFallbackRecoversOnNextRequest(t *testing.T) {
 	if peer.accepted.Load() != 2 || accepts.Load() != 2 {
 		t.Fatalf("new requests reused silent connections: physical H2=%d H3=%d", peer.accepted.Load(), accepts.Load())
 	}
+	if resetHasProgress(failure.progress) {
+		t.Fatal("a different physical connection signalled recovery")
+	}
 	assertHTTP2PingTestEcho(t, oldH2, "live H2 sibling")
+	if !resetHasProgress(failure.progress) {
+		t.Fatal("sibling DATA did not signal recovery")
+	}
+	probe := dial(func(ctx context.Context, target *config.Target, dest string) (net.Conn, error) {
+		return manager.dial(context.WithValue(ctx, connectResetProbeKey{}, failure.progress), target, dest)
+	})
+	assertHTTP2PingTestEcho(t, probe, "recovered H2")
+	if lastConnect.Load() != 1 || peer.accepted.Load() != 2 || accepts.Load() != 2 {
+		t.Fatal("probe missed the recovered H2 connection")
+	}
 	assertHTTP2PingTestEcho(t, oldH3, "live H3 sibling")
 }

@@ -222,7 +222,8 @@ def transform(path, source):
             "\t\t\t\treturn nil, cs.abortErr\n")
         source = replace_once(source, "\tpendingResets int\n",
             "\tpendingResets int\n"
-            "\tconnectReset *atomic.Bool // shared by CONNECT resets until the next sign of life\n"
+            "\tconnectReset *connectReset // shared by CONNECT resets until the next sign of life\n"
+            "\tlastConnectProgress <-chan struct{} // most recent recovered CONNECT reset\n"
             "\tpendingRefund int // response bytes awaiting a connection credit refund\n"
             "\tconnectReserveDisabled bool // ordinary request seen or CONNECT reserve already used\n")
         source = replace_once(source, "\tsentHeaders   bool\n",
@@ -234,9 +235,9 @@ def transform(path, source):
         source = replace_once(source, "\t\t\t\t\t\tcc.pendingResets++\n",
             "\t\t\t\t\t\tcc.pendingResets++\n\t\t\t\t\t\tcc.noteConnectResetLocked(cs)\n")
         source = replace_once(source, "\t\t\tcc.pendingResets = 0\n",
-            "\t\t\tcc.pendingResets = 0\n\t\t\tcc.connectReset = nil\n")
+            "\t\t\tcc.pendingResets = 0\n\t\t\tcc.finishConnectResetLocked()\n")
         source = replace_once(source, "\t\trl.cc.rstStreamPingsBlocked = false\n",
-            "\t\trl.cc.rstStreamPingsBlocked = false\n\t\trl.cc.connectReset = nil\n")
+            "\t\trl.cc.rstStreamPingsBlocked = false\n\t\trl.cc.finishConnectResetLocked()\n")
         source = replace_once(source, "\treturn cc.canTakeNewRequestLocked()\n",
             "\treturn cc.canReserveRequestLocked()\n")
         source = replace_once(source, "\tif st := cc.idleStateLocked(); !st.canTakeNewRequest {\n",

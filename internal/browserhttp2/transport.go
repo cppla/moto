@@ -249,9 +249,10 @@ type ClientConn struct {
 	// a PING response. This limits the number of requests we'll try to send to a
 	// completely unresponsive connection.
 	pendingResets          int
-	connectReset           *atomic.Bool // shared by CONNECT resets until the next sign of life
-	pendingRefund          int          // response bytes awaiting a connection credit refund
-	connectReserveDisabled bool         // ordinary request seen or CONNECT reserve already used
+	connectReset           *connectReset   // shared by CONNECT resets until the next sign of life
+	lastConnectProgress    <-chan struct{} // most recent recovered CONNECT reset
+	pendingRefund          int             // response bytes awaiting a connection credit refund
+	connectReserveDisabled bool            // ordinary request seen or CONNECT reserve already used
 
 	// readBeforeStreamID is the smallest stream ID that has not been followed by
 	// a frame read from the peer. We use this to determine when a request may
@@ -2543,7 +2544,7 @@ func (rl *clientConnReadLoop) streamByIDLocked(id uint32, headerOrData bool) *cl
 		// Work around an unfortunate gRPC behavior.
 		// See comment on ClientConn.rstStreamPingsBlocked for details.
 		rl.cc.rstStreamPingsBlocked = false
-		rl.cc.connectReset = nil
+		rl.cc.finishConnectResetLocked()
 	}
 	rl.cc.readBeforeStreamID = rl.cc.nextStreamID
 	cs := rl.cc.streams[id]
@@ -2775,7 +2776,7 @@ func (rl *clientConnReadLoop) processPing(f *PingFrame) error {
 		if cc.pendingResets > 0 {
 			// See clientStream.cleanupWriteRequest.
 			cc.pendingResets = 0
-			cc.connectReset = nil
+			cc.finishConnectResetLocked()
 			cc.rstStreamPingsBlocked = true
 			cc.cond.Broadcast()
 		}

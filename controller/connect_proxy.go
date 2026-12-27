@@ -223,7 +223,14 @@ func (manager *connectProxyManager) dialForRule(ctx context.Context, rule string
 	}()
 	protocols := target.ConnectProxy.Protocols
 	order := manager.beginHTTP2First(rule, target)
-	if order.preferH3 {
+	if connectResetProbe(ctx) != nil {
+		// This exception to target cooldown is valid for one recovered H2
+		// connection only. Do not override a newer H3 preference or fall back.
+		if order.preferH3 || len(protocols) != 2 || protocols[0] != config.ConnectProxyH2 || protocols[1] != config.ConnectProxyH3 {
+			return nil, ErrCircuitOpen
+		}
+		protocols = protocols[:1]
+	} else if order.preferH3 {
 		protocols = []string{config.ConnectProxyH3, config.ConnectProxyH2}
 	}
 	for index, protocol := range protocols {
@@ -397,7 +404,13 @@ func (manager *connectProxyManager) dialForRule(ctx context.Context, rule string
 	if len(failures) == 0 {
 		return nil, errors.New("CONNECT proxy has no protocols")
 	}
-	return nil, errors.Join(failures...)
+	joined := errors.Join(failures...)
+	if timeout := connectFallbackFromContext(ctx); timeout != nil && len(failures) == 2 && connectProxyOnlyCause(joined, context.DeadlineExceeded) {
+		if progress := timeout.ResetProgress(); progress != nil {
+			return nil, &connectResetTimeout{error: joined, progress: progress}
+		}
+	}
+	return nil, joined
 }
 
 func connectProxyAttemptOutcome(err error) string {

@@ -38,6 +38,7 @@ type routeHealthState struct {
 	ewma                time.Duration
 	lastAttempt         time.Time
 	consecutiveFailures int
+	resetProgress       <-chan struct{} // common H2 reset for the current failure streak
 	relayFailures       int
 	circuitOpen         bool
 	openUntil           time.Time
@@ -136,6 +137,7 @@ type routeAttempt struct {
 	key      routeHealthKey
 	id       uint64
 	valid    bool
+	early    bool
 }
 
 // routeProtocolPenaltySource overlays protocol-specific, transfer-time health
@@ -205,12 +207,14 @@ type routeRecoveryLease struct {
 	address       string
 	token         uint64
 	protocolProbe routeProtocolProbeLease
+	resetProgress <-chan struct{}
 }
 
 type routeRecoveryClaim struct {
 	address string
 	token   uint64
 	expires time.Time
+	done    chan struct{} // set only for an early recovery with no alternative route
 }
 
 type routeHealthRegistry struct {
@@ -322,7 +326,7 @@ func (registry *routeHealthRegistry) claimRecoveryProbe(
 		if now.Before(claim.expires) {
 			return routeRecoveryLease{}, false
 		}
-		delete(registry.recovery, ruleID)
+		registry.endRecoveryLocked(ruleID)
 	}
 	if retryAt := registry.recoveryNext[ruleID]; now.Before(retryAt) {
 		return routeRecoveryLease{}, false
@@ -350,20 +354,33 @@ func (registry *routeHealthRegistry) claimRecoveryProbe(
 			selectedIndex = index
 		}
 	}
-	if selected == nil || selectedState == nil {
-		return routeRecoveryLease{}, false
+	var progress <-chan struct{}
+	next := now.Add(routeRecoveryProbeInterval)
+	expires := now.Add(routeExplorationLeaseDuration(rule))
+	var done chan struct{}
+	if selected == nil {
+		// A real request may try one proven H2 connection before cooldown
+		// ends. Do not move any circuit's deadline or delay the regular probe.
+		selected, next = registry.earlyRecoveryLocked(rule, ruleID, now, excluded)
+		if selected == nil {
+			return routeRecoveryLease{}, false
+		}
+		progress = registry.states[routeHealthKey{rule: ruleID, addr: selected.Address}].resetProgress
+		expires = next
+		done = make(chan struct{})
 	}
 	registry.nextRecovery++
 	if registry.nextRecovery == 0 {
 		registry.nextRecovery++
 	}
-	lease := routeRecoveryLease{ruleKey: ruleID, address: selected.Address, token: registry.nextRecovery}
+	lease := routeRecoveryLease{ruleKey: ruleID, address: selected.Address, token: registry.nextRecovery, resetProgress: progress}
 	registry.recovery[ruleID] = routeRecoveryClaim{
 		address: selected.Address,
 		token:   lease.token,
-		expires: now.Add(routeExplorationLeaseDuration(rule)),
+		expires: expires,
+		done:    done,
 	}
-	registry.recoveryNext[ruleID] = now.Add(routeRecoveryProbeInterval)
+	registry.recoveryNext[ruleID] = next
 	return lease, true
 }
 
@@ -374,7 +391,7 @@ func (registry *routeHealthRegistry) releaseRecoveryProbe(lease routeRecoveryLea
 	registry.Lock()
 	claim, exists := registry.recovery[lease.ruleKey]
 	if exists && claim.address == lease.address && claim.token == lease.token {
-		delete(registry.recovery, lease.ruleKey)
+		registry.endRecoveryLocked(lease.ruleKey)
 	}
 	registry.Unlock()
 }
@@ -395,16 +412,25 @@ func (registry *routeHealthRegistry) recoveryProbeDue(rule *config.Rule, now tim
 	if retryAt := registry.recoveryNext[ruleID]; now.Before(retryAt) {
 		return false
 	}
+	resumed := false
 	for _, target := range rule.Targets {
 		if target == nil || target.Address == "" {
 			continue
 		}
 		state := registry.states[routeHealthKey{rule: ruleID, addr: target.Address}]
-		if state != nil && state.circuitOpen && !state.halfOpen && !now.Before(state.openUntil) {
+		if state == nil || !state.circuitOpen || state.halfOpen {
+			continue
+		}
+		if !now.Before(state.openUntil) {
 			return true
 		}
+		resumed = resumed || resetHasProgress(state.resetProgress)
 	}
-	return false
+	if !resumed {
+		return false
+	}
+	target, _ := registry.earlyRecoveryLocked(rule, ruleID, now, nil)
+	return target != nil
 }
 
 // protocolPenalty invokes the immutable protocol-health source without taking
@@ -484,6 +510,10 @@ func (registry *routeHealthRegistry) beginWithProbePolicy(rule *config.Rule, add
 	if state.circuitOpen && (!allowProbe || now.Before(state.openUntil) || state.halfOpen) {
 		return routeAttempt{}, ErrCircuitOpen
 	}
+	return registry.admitLocked(key, state, now), nil
+}
+
+func (registry *routeHealthRegistry) admitLocked(key routeHealthKey, state *routeHealthState, now time.Time) routeAttempt {
 	registry.nextAttempt++
 	attempt := routeAttempt{registry: registry, key: key, id: registry.nextAttempt, valid: true}
 	state.lastAttempt = now
@@ -491,7 +521,7 @@ func (registry *routeHealthRegistry) beginWithProbePolicy(rule *config.Rule, add
 		state.halfOpen = true
 		state.halfOpenAttempt = attempt.id
 	}
-	return attempt, nil
+	return attempt
 }
 
 // routeObserve records the outcome of an admitted route attempt. A cancelled
@@ -546,6 +576,7 @@ func routeObserve(attempt routeAttempt, latency time.Duration, err error, now ti
 	state.observed = true
 
 	if errors.Is(err, errRouteReachable) {
+		state.resetProgress = nil
 		state.consecutiveFailures = 0
 		state.relayFailures = 0
 		state.circuitOpen = false
@@ -564,6 +595,7 @@ func routeObserve(attempt routeAttempt, latency time.Duration, err error, now ti
 	}
 
 	if err == nil {
+		state.resetProgress = nil
 		if latency < 0 {
 			latency = 0
 		}
@@ -596,13 +628,20 @@ func routeObserve(attempt routeAttempt, latency time.Duration, err error, now ti
 	// circuit must not extend its cooldown. Only the claimed probe can reopen
 	// an already-open circuit.
 	if state.circuitOpen {
-		state.consecutiveFailures++
 		state.halfOpen = false
 		state.halfOpenAttempt = 0
+		state.resetProgress = nil
+		if attempt.early {
+			// An unsuccessful early attempt spends only the early opportunity.
+			// Leave the scheduled half-open probe and backoff unchanged.
+			return
+		}
+		state.consecutiveFailures++
 		state.cooldown = nextRouteCooldown(state.cooldown)
 		state.openUntil = now.Add(state.cooldown)
 		return
 	}
+	state.observeResetTimeout(err)
 	state.consecutiveFailures++
 	if state.consecutiveFailures >= routeFailureThreshold {
 		state.circuitOpen = true
@@ -626,6 +665,7 @@ func routeReportFailure(attempt routeAttempt, err error, now time.Time) {
 		return
 	}
 	state.observed = true
+	state.resetProgress = nil
 	state.relayFailures++
 	if state.relayFailures >= routeFailureThreshold {
 		state.circuitOpen = true
@@ -650,6 +690,7 @@ func routeReportSuccess(attempt routeAttempt) {
 	// Both failure streaks must be cleared or two old replenishment failures plus
 	// one later failure would be misreported as three consecutive failures.
 	state.observed = true
+	state.resetProgress = nil
 	state.consecutiveFailures = 0
 	state.relayFailures = 0
 	state.cooldown = 0
@@ -717,7 +758,7 @@ func (registry *routeHealthRegistry) clear(rules []*config.Rule) {
 	}
 	for key := range registry.recovery {
 		if _, ok := keys[key]; ok {
-			delete(registry.recovery, key)
+			registry.endRecoveryLocked(key)
 		}
 	}
 	for key := range registry.recoveryNext {

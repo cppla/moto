@@ -903,6 +903,7 @@ func (runtime *routingRuntime) raceBoostTargetsTracked(
 	foregroundGlobalCapacityLimited := false
 	foregroundFallbackTryOnly := false
 	afterExclusiveProbe := false
+	waitedForRecovery := false
 	var foregroundCapacityErr error
 	launchAvailable := func(tryOnly bool) bool {
 		if maintenanceCapacityLimited || foregroundGlobalCapacityLimited || actualAttempts >= targetAttemptLimit {
@@ -936,6 +937,11 @@ func (runtime *routingRuntime) raceBoostTargetsTracked(
 				)
 			}
 			if len(candidates) == 0 {
+				if !waitedForRecovery && recovery.token == 0 && len(attempted) == 0 &&
+					runtime.routes.waitForEarlyRecovery(raceCtx, rule) {
+					waitedForRecovery = true
+					continue
+				}
 				break
 			}
 			// With one CONNECT attempt left after a serial probe, prefer
@@ -994,6 +1000,13 @@ func (runtime *routingRuntime) raceBoostTargetsTracked(
 						deliverBoostResult(raceCtx, results, result)
 					}
 					dialCtx := withRouteProtocolProbeLease(raceCtx, candidate.protocolProbe)
+					early := candidate.recoveryProbe && recovery.resetProgress != nil
+					if early {
+						// Keep the normal H2 share of the H2/H3 decision budget.
+						bounded, cancelProbe := context.WithTimeout(dialCtx, boostDecisionTimeout(rule)/2)
+						defer cancelProbe()
+						dialCtx = context.WithValue(bounded, connectResetProbeKey{}, recovery.resetProgress)
+					}
 					// An exclusive recovery probe can otherwise exhaust the decision
 					// while queued behind another rule's dials to the same target.
 					admissionCtx := dialCtx
@@ -1030,7 +1043,13 @@ func (runtime *routingRuntime) raceBoostTargetsTracked(
 						return
 					}
 					started := time.Now()
-					attempt, err := runtime.routes.begin(rule, addr, started)
+					var attempt routeAttempt
+					var err error
+					if early {
+						attempt, err = runtime.routes.beginEarlyRecovery(rule, recovery, started)
+					} else {
+						attempt, err = runtime.routes.begin(rule, addr, started)
+					}
 					if err != nil {
 						releaseDial()
 						finish(dialResult{addr: addr, err: err})

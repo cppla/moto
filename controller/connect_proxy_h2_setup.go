@@ -17,10 +17,11 @@ var errHTTP2SetupCleanupDeadline = errors.Join(errConnectProxyProtocolCapacity, 
 // transport-wide snapshot would also group CONNECT or stream-capacity waits
 // with an unrelated dial that happens to be in progress.
 type http2SetupWaiter struct {
-	deadline time.Time // original CONNECT deadline, immutable after publication
-	mu       sync.Mutex
-	call     *http2ConnectDialCall
-	cleanup  bool
+	deadline      time.Time       // original CONNECT deadline, immutable after publication
+	resetProgress <-chan struct{} // restrict an early probe to its recovered connection
+	mu            sync.Mutex
+	call          *http2ConnectDialCall
+	cleanup       bool
 }
 
 func withHTTP2SetupWaiter(ctx context.Context, waiter *http2SetupWaiter) context.Context {
