@@ -88,6 +88,42 @@ func TestBoostRecoveryRequiresNewProgressOnOneReset(t *testing.T) {
 	}
 }
 
+func TestBoostRecoveryResetDoesNotCrossReload(t *testing.T) {
+	for _, reply := range []string{"before reload", "after reload"} {
+		t.Run(reply, func(t *testing.T) {
+			old, next := newRoutingRuntime(), newRoutingRuntime()
+			defer old.connectProxy.close()
+			defer old.stopBackground()
+			defer next.connectProxy.close()
+			defer next.stopBackground()
+			rule, start := resetRecoveryRule(), time.Now()
+			progress := make(chan struct{})
+			tripResetRoute(t, old.routes, rule, start, progress, "")
+			tripRouteInRegistry(t, old.routes, rule, rule.Targets[1].Address, start)
+			if reply == "before reload" {
+				close(progress)
+			}
+			reloaded := *rule
+			next.inheritUnchangedState(old, []*config.Rule{rule}, []*config.Rule{&reloaded})
+			if reply == "after reload" {
+				close(progress)
+			}
+			now := start.Add(time.Second)
+			if !old.routes.recoveryProbeDue(rule, now) || next.routes.recoveryProbeDue(&reloaded, now) {
+				t.Fatal("only the pool with the original H2 connection may probe early")
+			}
+			addr := rule.Targets[0].Address
+			want := old.routes.snapshot(rule, addr, now)
+			if got := next.routes.snapshot(&reloaded, addr, now); got != want {
+				t.Fatalf("route health changed across reload: got %+v, want %+v", got, want)
+			}
+			if lease, ok := next.routes.claimRecoveryProbe(&reloaded, want.OpenUntil, nil); !ok || lease.resetProgress != nil {
+				t.Fatal("regular recovery was displaced")
+			}
+		})
+	}
+}
+
 func TestBoostRecoveryResetOwnerAndOriginalSchedule(t *testing.T) {
 	for _, result := range []error{nil, errRouteReachable, context.Canceled, context.DeadlineExceeded, ErrCircuitOpen} {
 		name := "success"

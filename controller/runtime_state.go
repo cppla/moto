@@ -129,6 +129,8 @@ func (runtime *routingRuntime) inheritUnchangedState(previous *routingRuntime, o
 				continue
 			}
 			clone := *state
+			// Only the old H2 pool can reuse the connection that sent this reset.
+			clone.resetProgress = nil
 			clone.halfOpen = false
 			clone.halfOpenAttempt = 0
 			clone.minValidAttempt = 0
