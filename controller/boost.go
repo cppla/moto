@@ -775,8 +775,10 @@ func (runtime *routingRuntime) raceCachedBoostTargetWithDial(
 			if launchAlternatives(boostRaceWidth-active, true, true) == 0 {
 				metricBoostHedgeEvent(rule.Name, boostHedgeNoCandidate)
 			}
-		case <-ctx.Done():
-			return outcome, ctx.Err()
+		case <-raceCtx.Done():
+			// The parent's Done can close before the deadline reaches the
+			// race. Don't let deferred cancel turn it into a lost hedge.
+			return outcome, raceCtx.Err()
 		}
 	}
 
@@ -1164,8 +1166,9 @@ func (runtime *routingRuntime) raceBoostTargetsTracked(
 				dialErrors = append(dialErrors, fmt.Errorf("%s: %w", result.addr, result.err))
 			}
 			launchAvailable(foregroundFallbackTryOnly)
-		case <-ctx.Done():
-			return dialResult{}, ctx.Err()
+		case <-raceCtx.Done():
+			// Preserve the deadline for candidates, as in the cached race.
+			return dialResult{}, raceCtx.Err()
 		}
 	}
 	if err := ctx.Err(); err != nil {

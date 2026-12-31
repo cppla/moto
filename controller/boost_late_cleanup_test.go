@@ -33,6 +33,45 @@ func (*boostSlowCloseConn) Close() error {
 	return nil
 }
 
+// Make the decision deadline visible to the owner one tick before it
+// propagates to the candidates, without relying on goroutine scheduling.
+type delayedBoostDeadline struct{ context.Context }
+
+func (delayedBoostDeadline) Value(any) any { return nil } // use the AfterFunc hook below
+
+func (ctx delayedBoostDeadline) AfterFunc(f func()) func() bool {
+	return context.AfterFunc(ctx.Context, func() {
+		time.Sleep(time.Nanosecond)
+		f()
+	})
+}
+
+func TestBoostDecisionDeadlineReachesCandidates(t *testing.T) {
+	for _, mode := range []string{"fresh", "cached"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newRoutingRuntime()
+				defer r.stopBackground()
+				rule := boostTestRule(t.Name(), "127.0.0.1:9006", "primary.example:443")
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				var candidateErr error
+				dial := func(ctx context.Context, _ string) (net.Conn, error) {
+					<-ctx.Done()
+					candidateErr = ctx.Err()
+					return nil, candidateErr
+				}
+				_, err := runBoostCleanupRace(delayedBoostDeadline{ctx}, r, rule, mode == "cached", dial)
+				r.boost.candidates.Wait()
+				time.Sleep(time.Nanosecond) // drain the callback even if cleanup canceled the candidate first
+				if err != context.DeadlineExceeded || candidateErr != context.DeadlineExceeded {
+					t.Fatalf("decision error %v, candidate error %v, want both to time out", err, candidateErr)
+				}
+			})
+		})
+	}
+}
+
 func TestBoostWinnerBeforeDeadlineWithSlowLoserCleanup(t *testing.T) {
 	for _, mode := range []string{"fresh", "cached"} {
 		for _, loserResult := range []string{"success", "canceled", "conn_and_error", "slow_close"} {
